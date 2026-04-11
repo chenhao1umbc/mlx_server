@@ -1,0 +1,30 @@
+MLX Server - Manual Setup Instructions
+=======================================
+
+1. START THE SERVER
+-------------------
+cd /Users/hc/Documents/research/Projects/mlx_server
+bash restart.sh
+
+
+2. REGISTER HEALTHCHECK (auto-restart every 5 min)
+---------------------------------------------------
+Run:
+    crontab -e
+
+This opens a text editor. Add this line at the bottom:
+    */15 * * * * /Users/hc/Documents/research/Projects/mlx_server/healthcheck.sh
+
+Save and quit:
+  - vi (default): Esc → :wq → Enter
+  - nano:         Ctrl+O → Enter → Ctrl+X
+
+Verify cron is registered:
+    crontab -l
+
+
+NOTES
+-----
+- Server runs on http://localhost:8081
+- Logs: server.log, healthcheck.log
+- To stop: pkill -f run_server.py
