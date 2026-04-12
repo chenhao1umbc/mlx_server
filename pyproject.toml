@@ -5,5 +5,5 @@ requires-python = ">=3.13"
 dependencies = [
     "mlx>=0.22.0",
     "mlx-lm>=0.21.0",
+    "mlx-vlm>=0.4.4",
 ]
-models

@@ -4,16 +4,16 @@ MLX Server - Manual Setup Instructions
 1. START THE SERVER
 -------------------
 cd /Users/hc/Documents/research/Projects/mlx_server
-bash restart.sh
+bash restart_vlm.sh
 
 
-2. REGISTER HEALTHCHECK (auto-restart every 5 min)
----------------------------------------------------
+2. REGISTER HEALTHCHECK (auto-restart every 15 min)
+----------------------------------------------------
 Run:
     crontab -e
 
 This opens a text editor. Add this line at the bottom:
-    */15 * * * * /Users/hc/Documents/research/Projects/mlx_server/healthcheck.sh
+    */15 * * * * /Users/hc/Documents/research/Projects/mlx_server/healthcheck_vlm.sh
 
 Save and quit:
   - vi (default): Esc → :wq → Enter
@@ -26,5 +26,7 @@ Verify cron is registered:
 NOTES
 -----
 - Server runs on http://localhost:8081
-- Logs: server.log, healthcheck.log
-- To stop: pkill -f run_server.py
+- Supports text and image (vision) inputs via OpenAI-compatible API
+- KV cache: TurboQuant 4-bit (RHT rotation + MSE codebook, equivalent to LEAN 4-bit)
+- Logs: server_vlm.log, healthcheck_vlm.log
+- To stop: pkill -f run_server_vlm.py

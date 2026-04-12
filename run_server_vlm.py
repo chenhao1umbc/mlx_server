@@ -1,0 +1,311 @@
+"""MLX-VLM server with vision support, TurboQuant 4-bit KV cache, and prompt caching.
+
+Patches applied before mlx_vlm.server starts:
+
+  1. Prompt cache injection
+     stream_generate() already supports PromptCacheState (finds common prefix,
+     reuses KV cache, auto-updates state after each turn) but the server never
+     passes one. We inject a global PromptCacheState into every call so the KV
+     cache from the previous request is reused — equivalent to mlx_lm's
+     --prompt-cache-size behaviour.
+
+  2. Cache reset on model change
+     get_cached_model() is patched to reset the PromptCacheState whenever a
+     different model is loaded, preventing stale cache cross-contamination.
+
+  3. enable_thinking default
+     TemplateParams.template_kwargs() is patched to default enable_thinking=True
+     so Gemma 4 always reasons before answering without clients needing to set it.
+     Override per-request with {"enable_thinking": false} to suppress thinking.
+
+  4. Thinking token rewrite middleware
+     Gemma 4 embeds thinking tokens (<|channel>thought ... <channel|>) inside the
+     content field. ASGI middleware intercepts /v1/chat/completions responses and
+     streams each thinking token immediately as a reasoning_content delta so TTFT
+     is not delayed. Tool call tokens (<|tool_call>...<tool_call|>) are suppressed
+     from content (parsed server-side into the tool_calls field).
+"""
+
+import copy
+import json
+import sys
+
+# mlx_vlm/__init__.py does `from .generate import stream_generate`, which shadows
+# the submodule name. Use sys.modules to get the actual module object for patching.
+import mlx_vlm.generate  # ensure submodule is in sys.modules
+import mlx_vlm.server as _server_mod
+
+_gen_mod = sys.modules["mlx_vlm.generate"]
+
+from mlx_vlm.generate import PromptCacheState
+from mlx_vlm.turboquant import TurboQuantKVCache as _TurboQuantKVCache
+
+_prompt_cache_state = PromptCacheState()
+_orig_stream_generate = _gen_mod.stream_generate
+
+
+def _patched_stream_generate(
+    model, processor, prompt, image=None, audio=None, **kwargs
+):
+    global _prompt_cache_state
+    if "prompt_cache_state" not in kwargs:
+        # PromptCacheState trimming slices .keys as a tensor, which fails on
+        # TurboQuantMSEState objects. Reset the state once TurboQuant activates
+        # so we never attempt to trim a quantized cache.
+        cache = _prompt_cache_state.cache
+        if cache is not None and any(isinstance(c, _TurboQuantKVCache) for c in cache):
+            print("TurboQuant cache detected — resetting prompt cache state.", flush=True)
+            _prompt_cache_state = PromptCacheState()
+        kwargs["prompt_cache_state"] = _prompt_cache_state
+    yield from _orig_stream_generate(
+        model, processor, prompt, image=image, audio=audio, **kwargs
+    )
+
+
+_gen_mod.stream_generate = _patched_stream_generate
+_server_mod.stream_generate = _patched_stream_generate
+
+_MODEL_ALIASES = {
+    "gemma-4-26b-a4b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
+    "gemma4-26b-8bit": "models/gemma-4-26b-a4b-it-8bit",
+    "gemma-4-26b-8bit": "models/gemma-4-26b-a4b-it-8bit",
+    "mlx-community/gemma-4-26b-a4b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
+}
+
+_orig_get_cached_model = _server_mod.get_cached_model
+
+
+def _patched_get_cached_model(model_path, adapter_path=None):
+    global _prompt_cache_state
+    model_path = _MODEL_ALIASES.get(model_path, model_path)
+    cache_key = (model_path, adapter_path)
+    if (
+        _server_mod.model_cache.get("cache_key") != cache_key
+        and _server_mod.model_cache
+    ):
+        print("Model changed — resetting prompt cache state.", flush=True)
+        _prompt_cache_state = PromptCacheState()
+    return _orig_get_cached_model(model_path, adapter_path)
+
+
+_server_mod.get_cached_model = _patched_get_cached_model
+
+_orig_template_kwargs = _server_mod.TemplateParams.template_kwargs
+
+
+def _patched_template_kwargs(self):
+    kwargs = _orig_template_kwargs(self)
+    if self.enable_thinking is None:
+        kwargs["enable_thinking"] = True
+    return kwargs
+
+
+_server_mod.TemplateParams.template_kwargs = _patched_template_kwargs
+
+# Gemma 4 thinking and tool-call delimiters emitted by the chat template.
+_THINK_START = "<|channel>thought"
+_THINK_END = "<channel|>"
+_TOOL_START = "<|tool_call>"
+_TOOL_END = "<tool_call|>"
+_CHAT_PATHS = {"/v1/chat/completions", "/chat/completions"}
+
+
+def _split_full_text(text: str) -> tuple[str, str]:
+    """Split a complete (non-streaming) text into (reasoning, content)."""
+    start = text.find(_THINK_START)
+    if start == -1:
+        return "", text
+    end = text.find(_THINK_END, start + len(_THINK_START))
+    if end == -1:
+        return text[start + len(_THINK_START):], ""
+    reasoning = text[start + len(_THINK_START):end]
+    content = text[:start] + text[end + len(_THINK_END):]
+    return reasoning, content
+
+
+def _rewrite_sse_events(text: str, state: dict) -> str:
+    """
+    Process SSE body text. Thinking tokens are streamed immediately as
+    reasoning_content deltas (one per token) so TTFT is not delayed.
+    Tool call tokens are still suppressed (parsed server-side).
+    """
+    events = text.split("\n\n")
+    out = []
+    for event in events:
+        stripped = event.strip()
+        if not stripped:
+            out.append(event)
+            continue
+        if not stripped.startswith("data: "):
+            out.append(event)
+            continue
+        data_str = stripped[6:]
+        if data_str == "[DONE]":
+            out.append(event)
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            out.append(event)
+            continue
+        out.extend(_process_stream_chunk(chunk, state))
+
+    return "\n\n".join(out)
+
+
+def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
+    """Return list of SSE event strings for this chunk.
+
+    Thinking tokens  → emitted immediately as reasoning_content deltas.
+    Tool call tokens → suppressed (server parses them into tool_calls field).
+    """
+    choices = chunk.get("choices", [])
+    if not choices:
+        return ["data: " + json.dumps(chunk, ensure_ascii=False)]
+
+    choice = choices[0]
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return ["data: " + json.dumps(chunk, ensure_ascii=False)]
+
+    # Final chunk: fix finish_reason when tool calls are present.
+    if choice.get("finish_reason") == "stop" and delta.get("tool_calls"):
+        chunk = copy.deepcopy(chunk)
+        chunk["choices"][0]["finish_reason"] = "tool_calls"
+        return ["data: " + json.dumps(chunk, ensure_ascii=False)]
+
+    raw = delta.get("content") or ""
+    if not raw:
+        return ["data: " + json.dumps(chunk, ensure_ascii=False)]
+
+    out_events = []
+    i = 0
+
+    while i < len(raw):
+        if not state["in_thinking"] and not state["in_tool_call"]:
+            t_idx = raw.find(_THINK_START, i)
+            tc_idx = raw.find(_TOOL_START, i)
+            if t_idx == -1 and tc_idx == -1:
+                # Pure content — emit as-is.
+                c = copy.deepcopy(chunk)
+                c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:]}
+                out_events.append("data: " + json.dumps(c, ensure_ascii=False))
+                break
+            if t_idx != -1 and (tc_idx == -1 or t_idx <= tc_idx):
+                if i < t_idx:
+                    c = copy.deepcopy(chunk)
+                    c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:t_idx]}
+                    out_events.append("data: " + json.dumps(c, ensure_ascii=False))
+                state["in_thinking"] = True
+                i = t_idx + len(_THINK_START)
+            else:
+                if i < tc_idx:
+                    c = copy.deepcopy(chunk)
+                    c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:tc_idx]}
+                    out_events.append("data: " + json.dumps(c, ensure_ascii=False))
+                state["in_tool_call"] = True
+                i = tc_idx + len(_TOOL_START)
+
+        elif state["in_thinking"]:
+            idx = raw.find(_THINK_END, i)
+            if idx == -1:
+                # Still thinking — emit remaining as reasoning_content immediately.
+                if i < len(raw):
+                    r = copy.deepcopy(chunk)
+                    r["choices"][0]["delta"] = {
+                        "role": "assistant",
+                        "reasoning_content": raw[i:],
+                    }
+                    out_events.append("data: " + json.dumps(r, ensure_ascii=False))
+                break
+            # Emit thinking up to the end token, then exit thinking mode.
+            if i < idx:
+                r = copy.deepcopy(chunk)
+                r["choices"][0]["delta"] = {
+                    "role": "assistant",
+                    "reasoning_content": raw[i:idx],
+                }
+                out_events.append("data: " + json.dumps(r, ensure_ascii=False))
+            state["in_thinking"] = False
+            i = idx + len(_THINK_END)
+
+        else:  # in_tool_call — suppress until end token
+            idx = raw.find(_TOOL_END, i)
+            if idx == -1:
+                state["tool_call_buf"] += raw[i:]
+                break
+            state["tool_call_buf"] = ""
+            state["in_tool_call"] = False
+            i = idx + len(_TOOL_END)
+
+    return out_events
+
+
+def _rewrite_json_body(text: str) -> str:
+    """Rewrite a non-streaming JSON response body."""
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    for choice in body.get("choices", []):
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            continue
+        raw = msg.get("content") or ""
+        if not raw:
+            continue
+        reasoning, content = _split_full_text(raw)
+        msg["content"] = content
+        if reasoning.strip():
+            msg["reasoning_content"] = reasoning
+    return json.dumps(body, ensure_ascii=False)
+
+
+class _ThinkingMiddleware:
+    """ASGI middleware: moves Gemma 4 thinking tokens into reasoning_content."""
+
+    def __init__(self, app):
+        self._app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "") not in _CHAT_PATHS:
+            await self._app(scope, receive, send)
+            return
+
+        state = {
+            "in_thinking": False,
+            "in_tool_call": False, "tool_call_buf": "",
+            "is_sse": False,
+        }
+
+        async def rewrite_send(message):
+            if message["type"] == "http.response.start":
+                headers = []
+                for name, value in message.get("headers", []):
+                    if name.lower() == b"content-type" and b"text/event-stream" in value:
+                        state["is_sse"] = True
+                    # Drop content-length — body grows after rewrite.
+                    if name.lower() != b"content-length":
+                        headers.append((name, value))
+                message = {**message, "headers": headers}
+                await send(message)
+                return
+            if message["type"] != "http.response.body":
+                await send(message)
+                return
+            body = message.get("body", b"")
+            if body:
+                text = body.decode("utf-8", errors="replace")
+                if state["is_sse"]:
+                    text = _rewrite_sse_events(text, state)
+                else:
+                    text = _rewrite_json_body(text)
+                message = {**message, "body": text.encode("utf-8")}
+            await send(message)
+
+        await self._app(scope, receive, rewrite_send)
+
+
+_server_mod.app = _ThinkingMiddleware(_server_mod.app)
+
+sys.exit(_server_mod.main())
