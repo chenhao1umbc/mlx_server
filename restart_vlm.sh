@@ -39,7 +39,7 @@ else
 fi
 
 # Kill any remaining process holding port 8081.
-lsof -ti tcp:8081 | xargs kill -9 2>/dev/null || true
+lsof -ti tcp:8081 2>/dev/null | xargs kill -9 2>/dev/null || true
 
 sleep 2
 
