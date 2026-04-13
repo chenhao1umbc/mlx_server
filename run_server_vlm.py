@@ -19,10 +19,9 @@ Patches applied before mlx_vlm.server starts:
      thinking_budget is defaulted to 32768 tokens as a hard cap.
      GenerationParams.shared_generation_kwargs() is patched to override the
      library defaults (temp=0.0 greedy, top_p=1.0) with values tuned for Gemma 4:
-       temperature=1.0   — Google's recommended setting; allows exploratory reasoning in thinking blocks
-       top_p=0.95        — nucleus sampling to filter improbable tokens
-       top_k=64          — Google's official Gemma 4 recommendation (ai.google.dev/gemma/docs/core/model_card_4)
-       repetition_penalty=1.05 — discounts seen tokens, breaks runaway thinking loops
+       temperature=0.9   — text/reasoning default; drops to 0.5 automatically for vision requests
+       top_p=0.95        — nucleus sampling; no top_k so the exit token can always be sampled
+       repetition_penalty=1.1 — discounts seen tokens, breaks runaway thinking loops
      model_fields_set is checked so explicit per-request values are never overridden.
 
   4. Thinking token rewrite middleware
@@ -42,9 +41,11 @@ Patches applied before mlx_vlm.server starts:
      trim path always succeeds.
 """
 
+import asyncio
 import copy
 import json
 import sys
+import threading
 
 # mlx_vlm/__init__.py does `from .generate import stream_generate`, which shadows
 # the submodule name. Use sys.modules to get the actual module object for patching.
@@ -112,6 +113,12 @@ def _patched_stream_generate(
     if "prompt_cache_state" not in kwargs:
         kwargs["prompt_cache_state"] = _prompt_cache_state
 
+    # Use a lower temperature for vision requests so the model stays grounded
+    # in image details rather than being creative. Only applies when the client
+    # did not set temperature explicitly (i.e. it equals our text default).
+    if image is not None and kwargs.get("temperature") == _DEFAULT_TEMPERATURE:
+        kwargs["temperature"] = _DEFAULT_IMAGE_TEMPERATURE
+
     # In a growing conversation the cached prefix equals the cached length, so
     # PromptCacheState reuse never needs to trim the TurboQuant cache — only new
     # tokens are prefilled.  Guard the rare partial-match case (where trim would
@@ -125,12 +132,18 @@ def _patched_stream_generate(
         print(f"Prompt cache reuse failed ({type(e).__name__}: {e}) — resetting and retrying.", flush=True)
         _prompt_cache_state = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_state
-        yield from _orig_stream_generate(
+        for result in _orig_stream_generate(
             model, processor, prompt, image=image, audio=audio, **kwargs
-        )
+        ):
+            if _generation_cancel.is_set():
+                return
+            yield result
         return
     yield first
-    yield from gen
+    for result in gen:
+        if _generation_cancel.is_set():
+            return
+        yield result
 
 
 _gen_mod.stream_generate = _patched_stream_generate
@@ -164,14 +177,14 @@ _server_mod.get_cached_model = _patched_get_cached_model
 _orig_template_kwargs = _server_mod.TemplateParams.template_kwargs
 _orig_generation_kwargs = _server_mod.GenerationParams.shared_generation_kwargs
 
-_DEFAULT_THINKING_BUDGET = 32768
-# Sampling defaults tuned for Gemma 4 reasoning/general use.
+_DEFAULT_THINKING_BUDGET = 16384
+# Sampling defaults tuned for Gemma 4 — balanced instruction following and reasoning.
 # model_fields_set is used to detect whether the client explicitly sent a value;
 # if not, we inject our default so the library default (temp=0.0) is never used.
-_DEFAULT_TEMPERATURE = 1.0
+_DEFAULT_TEMPERATURE = 0.9        # text / reasoning
+_DEFAULT_IMAGE_TEMPERATURE = 0.5  # vision requests — factual detail over creativity
 _DEFAULT_TOP_P = 0.95
-_DEFAULT_TOP_K = 64
-_DEFAULT_REPETITION_PENALTY = 1.05
+_DEFAULT_REPETITION_PENALTY = 1.15
 
 
 def _patched_template_kwargs(self):
@@ -189,8 +202,6 @@ def _patched_generation_kwargs(self):
         kwargs["temperature"] = _DEFAULT_TEMPERATURE
     if "top_p" not in self.model_fields_set:
         kwargs["top_p"] = _DEFAULT_TOP_P
-    if "top_k" not in self.model_fields_set:
-        kwargs["top_k"] = _DEFAULT_TOP_K
     if self.repetition_penalty is None:
         kwargs["repetition_penalty"] = _DEFAULT_REPETITION_PENALTY
     return kwargs
@@ -375,9 +386,33 @@ class _ThinkingMiddleware:
             "in_tool_call": False, "tool_call_buf": "",
             "is_sse": False,
         }
+        disconnected = asyncio.Event()
+        watcher: asyncio.Task | None = None
+
+        async def _watch_disconnect():
+            # By the time this task starts, the request body has already been
+            # consumed by the app. The next receive() blocks until the client
+            # closes the connection, at which point we stop sending and cancel
+            # the MLX generator thread via the threading.Event.
+            try:
+                while True:
+                    msg = await receive()
+                    if msg["type"] == "http.disconnect":
+                        disconnected.set()
+                        _generation_cancel.set()
+                        return
+            except Exception:
+                disconnected.set()
+                _generation_cancel.set()
 
         async def rewrite_send(message):
+            nonlocal watcher
+            if disconnected.is_set():
+                # Client gone — drop the message silently to stop socket errors.
+                return
             if message["type"] == "http.response.start":
+                # Request body consumed; safe to start watching for disconnect now.
+                watcher = asyncio.create_task(_watch_disconnect())
                 headers = []
                 for name, value in message.get("headers", []):
                     if name.lower() == b"content-type" and b"text/event-stream" in value:
@@ -386,10 +421,16 @@ class _ThinkingMiddleware:
                     if name.lower() != b"content-length":
                         headers.append((name, value))
                 message = {**message, "headers": headers}
-                await send(message)
+                try:
+                    await send(message)
+                except Exception:
+                    disconnected.set()
                 return
             if message["type"] != "http.response.body":
-                await send(message)
+                try:
+                    await send(message)
+                except Exception:
+                    disconnected.set()
                 return
             body = message.get("body", b"")
             if body:
@@ -399,11 +440,32 @@ class _ThinkingMiddleware:
                 else:
                     text = _rewrite_json_body(text)
                 message = {**message, "body": text.encode("utf-8")}
-            await send(message)
+            try:
+                await send(message)
+            except Exception:
+                disconnected.set()
+            # Yield the event loop so the disconnect watcher task can run.
+            # Without this, uvicorn's buffered writes mean send() never truly
+            # blocks, the event loop never cycles, and the watcher never fires.
+            await asyncio.sleep(0)
 
-        await self._app(scope, receive, rewrite_send)
+        try:
+            async with _generation_lock:
+                _generation_cancel.clear()
+                await self._app(scope, receive, rewrite_send)
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
 
 
+_generation_lock = asyncio.Lock()
+# threading.Event so it is visible from both the asyncio event loop and the
+# MLX generator thread. asyncio.Event cannot cross thread boundaries.
+_generation_cancel = threading.Event()
 _server_mod.app = _ThinkingMiddleware(_server_mod.app)
 
 sys.exit(_server_mod.main())

@@ -9,7 +9,7 @@ echo "Stopping existing mlx-vlm server..."
 pkill -f "run_server_vlm.py" 2>/dev/null && echo "Stopped." || echo "No running vlm server found."
 
 # Kill any remaining process holding port 8081 (uvicorn workers survive pkill)
-fuser -k 8081/tcp 2>/dev/null || true
+lsof -ti tcp:8081 | xargs kill -9 2>/dev/null || true
 
 sleep 2
 
