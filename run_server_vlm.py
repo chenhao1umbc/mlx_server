@@ -16,13 +16,21 @@ Patches applied before mlx_vlm.server starts:
   3. enable_thinking, thinking_budget, and sampling defaults
      TemplateParams.template_kwargs() is patched to default enable_thinking=True
      so Gemma 4 always reasons before answering without clients needing to set it.
-     thinking_budget is defaulted to 32768 tokens as a hard cap.
+     thinking_budget is defaulted to 12000 tokens as a hard cap.
      GenerationParams.shared_generation_kwargs() is patched to override the
      library defaults (temp=0.0 greedy, top_p=1.0) with values tuned for Gemma 4:
        temperature=0.9   — text/reasoning default; drops to 0.5 automatically for vision requests
        top_p=0.95        — nucleus sampling; no top_k so the exit token can always be sampled
-       repetition_penalty=1.1 — discounts seen tokens, breaks runaway thinking loops
+       repetition_penalty=1.05 — discounts seen tokens, breaks runaway thinking loops
+     GenerationParams.generation_kwargs() is patched to raise the default max_tokens
+     from mlx_vlm's 256 to 16384 — 256 is exhausted by thinking alone.
      model_fields_set is checked so explicit per-request values are never overridden.
+     Thinking token mapping: thinking_start_token="<|think|>" (token 98) is used as
+     the input-detection probe (it IS injected into the prompt by the chat template).
+     After stream_generate primes the generator, thinking_start_token_id is overridden
+     to <|channel> (token 100) — the actual generated start-of-thinking delimiter —
+     so ThinkingBudgetCriteria can correctly detect multi-block re-entry.
+     thinking_end_token="<channel|>" (token 101) is the generated close delimiter.
 
   4. Thinking token rewrite middleware
      Gemma 4 embeds thinking tokens (<|channel>thought ... <channel|>) inside the
@@ -93,9 +101,13 @@ _orig_tq_update = _TurboQuantKVCache.update_and_fetch
 
 def _patched_tq_update(self, keys, values):
     result = _orig_tq_update(self, keys, values)
-    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
+    if isinstance(self.keys, _TQMSEState) and not isinstance(
+        self.keys, _TQMSEStateShim
+    ):
         self.keys = _TQMSEStateShim(*self.keys)
-    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
+    if isinstance(self.values, _TQMSEState) and not isinstance(
+        self.values, _TQMSEStateShim
+    ):
         self.values = _TQMSEStateShim(*self.values)
     return result
 
@@ -123,13 +135,18 @@ def _patched_stream_generate(
     # PromptCacheState reuse never needs to trim the TurboQuant cache — only new
     # tokens are prefilled.  Guard the rare partial-match case (where trim would
     # be attempted and would fail on quantized tensors) with a retry.
-    gen = _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs)
+    gen = _orig_stream_generate(
+        model, processor, prompt, image=image, audio=audio, **kwargs
+    )
     try:
         first = next(gen)
     except StopIteration:
         return
     except Exception as e:
-        print(f"Prompt cache reuse failed ({type(e).__name__}: {e}) — resetting and retrying.", flush=True)
+        print(
+            f"Prompt cache reuse failed ({type(e).__name__}: {e}) — resetting and retrying.",
+            flush=True,
+        )
         _prompt_cache_state = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_state
         for result in _orig_stream_generate(
@@ -139,6 +156,15 @@ def _patched_stream_generate(
                 return
             yield result
         return
+    # generate.py uses thinking_start_token as a prompt probe (<|think|>, token 98)
+    # to confirm thinking is active, then stores the same ID in ThinkingBudgetCriteria
+    # for re-entry detection. The probe must be <|think|> (in the prompt), but the
+    # actual generated re-entry token is <|channel> (100). Fix it now so that if the
+    # model exits thinking and re-enters (multi-block), the criteria re-activates.
+    tok = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    _crit = getattr(tok, "thinking_budget_criteria", None)
+    if _crit is not None:
+        _crit.thinking_start_token_id = _THINK_CHANNEL_TOKEN_ID
     yield first
     for result in gen:
         if _generation_cancel.is_set():
@@ -176,15 +202,17 @@ _server_mod.get_cached_model = _patched_get_cached_model
 
 _orig_template_kwargs = _server_mod.TemplateParams.template_kwargs
 _orig_generation_kwargs = _server_mod.GenerationParams.shared_generation_kwargs
+_orig_generation_kwargs_full = _server_mod.VLMRequest.generation_kwargs
 
-_DEFAULT_THINKING_BUDGET = 16384
+_DEFAULT_THINKING_BUDGET = 12000
+_DEFAULT_MAX_TOKENS = 16384  # mlx_vlm default is 256, far too low with thinking enabled
 # Sampling defaults tuned for Gemma 4 — balanced instruction following and reasoning.
 # model_fields_set is used to detect whether the client explicitly sent a value;
 # if not, we inject our default so the library default (temp=0.0) is never used.
-_DEFAULT_TEMPERATURE = 0.9        # text / reasoning
+_DEFAULT_TEMPERATURE = 0.9  # text / reasoning
 _DEFAULT_IMAGE_TEMPERATURE = 0.5  # vision requests — factual detail over creativity
 _DEFAULT_TOP_P = 0.95
-_DEFAULT_REPETITION_PENALTY = 1.15
+_DEFAULT_REPETITION_PENALTY = 1.05
 
 
 def _patched_template_kwargs(self):
@@ -193,6 +221,14 @@ def _patched_template_kwargs(self):
         kwargs["enable_thinking"] = True
     if self.thinking_budget is None:
         kwargs["thinking_budget"] = _DEFAULT_THINKING_BUDGET
+    # mlx_vlm defaults to Qwen3's <think>/</ think> delimiters.  Override with
+    # Gemma 4's actual tokens so ThinkingBudgetCriteria can (a) find the start
+    # token in the prompt to confirm thinking is active, and (b) force <channel|>
+    # when the budget is exceeded instead of injecting a foreign </think> string.
+    if "thinking_start_token" not in self.model_fields_set:
+        kwargs["thinking_start_token"] = "<|think|>"
+    if "thinking_end_token" not in self.model_fields_set:
+        kwargs["thinking_end_token"] = _THINK_END
     return kwargs
 
 
@@ -207,12 +243,25 @@ def _patched_generation_kwargs(self):
     return kwargs
 
 
+def _patched_generation_kwargs_full(self):
+    kwargs = _orig_generation_kwargs_full(self)
+    # mlx_vlm's DEFAULT_MAX_TOKENS is 256 — far too low with 12K thinking budget.
+    # Override when the client did not explicitly set max_tokens.
+    if "max_tokens" not in self.model_fields_set:
+        kwargs["max_tokens"] = _DEFAULT_MAX_TOKENS
+    return kwargs
+
+
 _server_mod.TemplateParams.template_kwargs = _patched_template_kwargs
 _server_mod.GenerationParams.shared_generation_kwargs = _patched_generation_kwargs
+_server_mod.VLMRequest.generation_kwargs = _patched_generation_kwargs_full
 
 # Gemma 4 thinking and tool-call delimiters emitted by the chat template.
+# <|channel>thought / <channel|> are the generated open/close thinking tokens
+# (equiv to <think> / </think>). <|think|> is the prompt-injected activation token.
 _THINK_START = "<|channel>thought"
 _THINK_END = "<channel|>"
+_THINK_CHANNEL_TOKEN_ID = 100  # <|channel> — generated start-of-thinking token
 _TOOL_START = "<|tool_call>"
 _TOOL_END = "<tool_call|>"
 _CHAT_PATHS = {"/v1/chat/completions", "/chat/completions"}
@@ -225,9 +274,9 @@ def _split_full_text(text: str) -> tuple[str, str]:
         return "", text
     end = text.find(_THINK_END, start + len(_THINK_START))
     if end == -1:
-        return text[start + len(_THINK_START):], ""
-    reasoning = text[start + len(_THINK_START):end]
-    content = text[:start] + text[end + len(_THINK_END):]
+        return text[start + len(_THINK_START) :], ""
+    reasoning = text[start + len(_THINK_START) : end]
+    content = text[:start] + text[end + len(_THINK_END) :]
     return reasoning, content
 
 
@@ -285,10 +334,16 @@ def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
     raw = delta.get("content") or ""
     if not raw:
         # Suppress empty-content structural chunks while inside a thinking block.
-        # They carry only role/tool_calls noise and cause opencode to start a new
-        # "Thinking:" render block each time role: "assistant" appears.
         if state["in_thinking"]:
             return []
+        # Pass the first role-bearing chunk so clients can initialize the message,
+        # then suppress all subsequent empty-content chunks until real output begins.
+        # The duplicates are decoded special tokens (<|channel>, thought) that the
+        # tokenizer silences, creating noise before opencode sees any reasoning.
+        if state["seen_role"]:
+            return []
+        if delta.get("role"):
+            state["seen_role"] = True
         return ["data: " + json.dumps(chunk, ensure_ascii=False)]
 
     out_events = []
@@ -303,20 +358,32 @@ def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
             if t_idx == -1 and tc_idx == -1:
                 # Pure content — emit as-is.
                 c = copy.deepcopy(chunk)
-                c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:]} if orig_role else {"content": raw[i:]}
+                c["choices"][0]["delta"] = (
+                    {"role": orig_role, "content": raw[i:]}
+                    if orig_role
+                    else {"content": raw[i:]}
+                )
                 out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 break
             if t_idx != -1 and (tc_idx == -1 or t_idx <= tc_idx):
                 if i < t_idx:
                     c = copy.deepcopy(chunk)
-                    c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:t_idx]} if orig_role else {"content": raw[i:t_idx]}
+                    c["choices"][0]["delta"] = (
+                        {"role": orig_role, "content": raw[i:t_idx]}
+                        if orig_role
+                        else {"content": raw[i:t_idx]}
+                    )
                     out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 state["in_thinking"] = True
                 i = t_idx + len(_THINK_START)
             else:
                 if i < tc_idx:
                     c = copy.deepcopy(chunk)
-                    c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:tc_idx]} if orig_role else {"content": raw[i:tc_idx]}
+                    c["choices"][0]["delta"] = (
+                        {"role": orig_role, "content": raw[i:tc_idx]}
+                        if orig_role
+                        else {"content": raw[i:tc_idx]}
+                    )
                     out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 state["in_tool_call"] = True
                 i = tc_idx + len(_TOOL_START)
@@ -383,8 +450,10 @@ class _ThinkingMiddleware:
 
         state = {
             "in_thinking": False,
-            "in_tool_call": False, "tool_call_buf": "",
+            "in_tool_call": False,
+            "tool_call_buf": "",
             "is_sse": False,
+            "seen_role": False,   # suppress duplicate empty role chunks before thinking
         }
         disconnected = asyncio.Event()
         watcher: asyncio.Task | None = None
@@ -415,7 +484,10 @@ class _ThinkingMiddleware:
                 watcher = asyncio.create_task(_watch_disconnect())
                 headers = []
                 for name, value in message.get("headers", []):
-                    if name.lower() == b"content-type" and b"text/event-stream" in value:
+                    if (
+                        name.lower() == b"content-type"
+                        and b"text/event-stream" in value
+                    ):
                         state["is_sse"] = True
                     # Drop content-length — body grows after rewrite.
                     if name.lower() != b"content-length":

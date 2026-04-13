@@ -13,5 +13,10 @@ wheels/
 models
 play.ipynb
 *.log
+*.log.bak
+.server.pid
+.warmup.pid
+.restart.lock
 .memsearch
 .ruff_cache
+test.txt
