@@ -4,7 +4,7 @@ MLX Server - Manual Setup Instructions
 1. START THE SERVER
 -------------------
 cd /Users/hc/Documents/research/Projects/mlx_server
-bash restart_vlm.sh
+bash restart_vlm.sh &
 
 
 2. REGISTER HEALTHCHECK (auto-restart every 15 min)

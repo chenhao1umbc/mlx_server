@@ -8,7 +8,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 echo "Stopping existing mlx-vlm server..."
 pkill -f "run_server_vlm.py" 2>/dev/null && echo "Stopped." || echo "No running vlm server found."
 
-sleep 1
+# Kill any remaining process holding port 8081 (uvicorn workers survive pkill)
+fuser -k 8081/tcp 2>/dev/null || true
+
+sleep 2
 
 echo "Starting mlx-vlm server..."
 cd "$SCRIPT_DIR"

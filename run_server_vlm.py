@@ -13,10 +13,17 @@ Patches applied before mlx_vlm.server starts:
      get_cached_model() is patched to reset the PromptCacheState whenever a
      different model is loaded, preventing stale cache cross-contamination.
 
-  3. enable_thinking default
+  3. enable_thinking, thinking_budget, and sampling defaults
      TemplateParams.template_kwargs() is patched to default enable_thinking=True
      so Gemma 4 always reasons before answering without clients needing to set it.
-     Override per-request with {"enable_thinking": false} to suppress thinking.
+     thinking_budget is defaulted to 32768 tokens as a hard cap.
+     GenerationParams.shared_generation_kwargs() is patched to override the
+     library defaults (temp=0.0 greedy, top_p=1.0) with values tuned for Gemma 4:
+       temperature=1.0   — Google's recommended setting; allows exploratory reasoning in thinking blocks
+       top_p=0.95        — nucleus sampling to filter improbable tokens
+       top_k=64          — Google's official Gemma 4 recommendation (ai.google.dev/gemma/docs/core/model_card_4)
+       repetition_penalty=1.05 — discounts seen tokens, breaks runaway thinking loops
+     model_fields_set is checked so explicit per-request values are never overridden.
 
   4. Thinking token rewrite middleware
      Gemma 4 embeds thinking tokens (<|channel>thought ... <channel|>) inside the
@@ -24,6 +31,15 @@ Patches applied before mlx_vlm.server starts:
      streams each thinking token immediately as a reasoning_content delta so TTFT
      is not delayed. Tool call tokens (<|tool_call>...<tool_call|>) are suppressed
      from content (parsed server-side into the tool_calls field).
+
+  5. TurboQuantMSEState shim
+     generate.py's trim code reads c.keys.shape[2] and slices c.keys[:,:,:n,:]
+     to trim the KV cache to the common prefix. TurboQuantMSEState is a NamedTuple
+     with no .shape attribute, causing AttributeError on every cache reuse attempt.
+     _TQMSEStateShim subclasses TurboQuantMSEState, adds a .shape property and a
+     __getitem__ that delegates to _slice_state. TurboQuantKVCache.update_and_fetch
+     is patched to wrap self.keys/values with the shim after every update so the
+     trim path always succeeds.
 """
 
 import copy
@@ -39,6 +55,51 @@ _gen_mod = sys.modules["mlx_vlm.generate"]
 
 from mlx_vlm.generate import PromptCacheState
 from mlx_vlm.turboquant import TurboQuantKVCache as _TurboQuantKVCache
+from mlx_vlm.turboquant import TurboQuantMSEState as _TQMSEState
+from mlx_vlm.turboquant import _slice_state as _tq_slice
+
+
+class _TQMSEStateShim(_TQMSEState):
+    """TurboQuantMSEState subclass that exposes .shape and slicing.
+
+    generate.py's cache trim code does:
+        cached_len = c.keys.shape[2]
+        c.keys = c.keys[:, :, :prefix_len, :]
+    TurboQuantMSEState is a NamedTuple with no .shape, causing AttributeError.
+    This shim adds .shape and delegates __getitem__ to _slice_state.
+    """
+
+    @property
+    def shape(self):
+        # Return a synthetic shape tuple; only index [2] (seq_len) is used.
+        return (1, 1, self.norms.shape[2], 1)
+
+    def __getitem__(self, idx):
+        # Handle c.keys[:, :, :prefix_len, :] — slice on axis 2.
+        if (
+            isinstance(idx, tuple)
+            and len(idx) >= 3
+            and isinstance(idx[2], slice)
+            and idx[2].stop is not None
+        ):
+            sliced = _tq_slice(self, idx[2].stop)
+            return _TQMSEStateShim(*sliced)
+        return self
+
+
+_orig_tq_update = _TurboQuantKVCache.update_and_fetch
+
+
+def _patched_tq_update(self, keys, values):
+    result = _orig_tq_update(self, keys, values)
+    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
+        self.keys = _TQMSEStateShim(*self.keys)
+    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
+        self.values = _TQMSEStateShim(*self.values)
+    return result
+
+
+_TurboQuantKVCache.update_and_fetch = _patched_tq_update
 
 _prompt_cache_state = PromptCacheState()
 _orig_stream_generate = _gen_mod.stream_generate
@@ -49,17 +110,27 @@ def _patched_stream_generate(
 ):
     global _prompt_cache_state
     if "prompt_cache_state" not in kwargs:
-        # PromptCacheState trimming slices .keys as a tensor, which fails on
-        # TurboQuantMSEState objects. Reset the state once TurboQuant activates
-        # so we never attempt to trim a quantized cache.
-        cache = _prompt_cache_state.cache
-        if cache is not None and any(isinstance(c, _TurboQuantKVCache) for c in cache):
-            print("TurboQuant cache detected — resetting prompt cache state.", flush=True)
-            _prompt_cache_state = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_state
-    yield from _orig_stream_generate(
-        model, processor, prompt, image=image, audio=audio, **kwargs
-    )
+
+    # In a growing conversation the cached prefix equals the cached length, so
+    # PromptCacheState reuse never needs to trim the TurboQuant cache — only new
+    # tokens are prefilled.  Guard the rare partial-match case (where trim would
+    # be attempted and would fail on quantized tensors) with a retry.
+    gen = _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs)
+    try:
+        first = next(gen)
+    except StopIteration:
+        return
+    except Exception as e:
+        print(f"Prompt cache reuse failed ({type(e).__name__}: {e}) — resetting and retrying.", flush=True)
+        _prompt_cache_state = PromptCacheState()
+        kwargs["prompt_cache_state"] = _prompt_cache_state
+        yield from _orig_stream_generate(
+            model, processor, prompt, image=image, audio=audio, **kwargs
+        )
+        return
+    yield first
+    yield from gen
 
 
 _gen_mod.stream_generate = _patched_stream_generate
@@ -91,16 +162,42 @@ def _patched_get_cached_model(model_path, adapter_path=None):
 _server_mod.get_cached_model = _patched_get_cached_model
 
 _orig_template_kwargs = _server_mod.TemplateParams.template_kwargs
+_orig_generation_kwargs = _server_mod.GenerationParams.shared_generation_kwargs
+
+_DEFAULT_THINKING_BUDGET = 32768
+# Sampling defaults tuned for Gemma 4 reasoning/general use.
+# model_fields_set is used to detect whether the client explicitly sent a value;
+# if not, we inject our default so the library default (temp=0.0) is never used.
+_DEFAULT_TEMPERATURE = 1.0
+_DEFAULT_TOP_P = 0.95
+_DEFAULT_TOP_K = 64
+_DEFAULT_REPETITION_PENALTY = 1.05
 
 
 def _patched_template_kwargs(self):
     kwargs = _orig_template_kwargs(self)
     if self.enable_thinking is None:
         kwargs["enable_thinking"] = True
+    if self.thinking_budget is None:
+        kwargs["thinking_budget"] = _DEFAULT_THINKING_BUDGET
+    return kwargs
+
+
+def _patched_generation_kwargs(self):
+    kwargs = _orig_generation_kwargs(self)
+    if "temperature" not in self.model_fields_set:
+        kwargs["temperature"] = _DEFAULT_TEMPERATURE
+    if "top_p" not in self.model_fields_set:
+        kwargs["top_p"] = _DEFAULT_TOP_P
+    if "top_k" not in self.model_fields_set:
+        kwargs["top_k"] = _DEFAULT_TOP_K
+    if self.repetition_penalty is None:
+        kwargs["repetition_penalty"] = _DEFAULT_REPETITION_PENALTY
     return kwargs
 
 
 _server_mod.TemplateParams.template_kwargs = _patched_template_kwargs
+_server_mod.GenerationParams.shared_generation_kwargs = _patched_generation_kwargs
 
 # Gemma 4 thinking and tool-call delimiters emitted by the chat template.
 _THINK_START = "<|channel>thought"
@@ -176,10 +273,17 @@ def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
 
     raw = delta.get("content") or ""
     if not raw:
+        # Suppress empty-content structural chunks while inside a thinking block.
+        # They carry only role/tool_calls noise and cause opencode to start a new
+        # "Thinking:" render block each time role: "assistant" appears.
+        if state["in_thinking"]:
+            return []
         return ["data: " + json.dumps(chunk, ensure_ascii=False)]
 
     out_events = []
     i = 0
+
+    orig_role = chunk["choices"][0]["delta"].get("role")
 
     while i < len(raw):
         if not state["in_thinking"] and not state["in_tool_call"]:
@@ -188,20 +292,20 @@ def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
             if t_idx == -1 and tc_idx == -1:
                 # Pure content — emit as-is.
                 c = copy.deepcopy(chunk)
-                c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:]}
+                c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:]} if orig_role else {"content": raw[i:]}
                 out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 break
             if t_idx != -1 and (tc_idx == -1 or t_idx <= tc_idx):
                 if i < t_idx:
                     c = copy.deepcopy(chunk)
-                    c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:t_idx]}
+                    c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:t_idx]} if orig_role else {"content": raw[i:t_idx]}
                     out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 state["in_thinking"] = True
                 i = t_idx + len(_THINK_START)
             else:
                 if i < tc_idx:
                     c = copy.deepcopy(chunk)
-                    c["choices"][0]["delta"] = {"role": "assistant", "content": raw[i:tc_idx]}
+                    c["choices"][0]["delta"] = {"role": orig_role, "content": raw[i:tc_idx]} if orig_role else {"content": raw[i:tc_idx]}
                     out_events.append("data: " + json.dumps(c, ensure_ascii=False))
                 state["in_tool_call"] = True
                 i = tc_idx + len(_TOOL_START)
@@ -212,19 +316,13 @@ def _process_stream_chunk(chunk: dict, state: dict) -> list[str]:
                 # Still thinking — emit remaining as reasoning_content immediately.
                 if i < len(raw):
                     r = copy.deepcopy(chunk)
-                    r["choices"][0]["delta"] = {
-                        "role": "assistant",
-                        "reasoning_content": raw[i:],
-                    }
+                    r["choices"][0]["delta"] = {"reasoning_content": raw[i:]}
                     out_events.append("data: " + json.dumps(r, ensure_ascii=False))
                 break
             # Emit thinking up to the end token, then exit thinking mode.
             if i < idx:
                 r = copy.deepcopy(chunk)
-                r["choices"][0]["delta"] = {
-                    "role": "assistant",
-                    "reasoning_content": raw[i:idx],
-                }
+                r["choices"][0]["delta"] = {"reasoning_content": raw[i:idx]}
                 out_events.append("data: " + json.dumps(r, ensure_ascii=False))
             state["in_thinking"] = False
             i = idx + len(_THINK_END)
