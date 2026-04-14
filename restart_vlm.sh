@@ -56,6 +56,7 @@ nohup uv run python run_server_vlm.py \
     --host 0.0.0.0 \
     --kv-quant-scheme turboquant \
     --kv-bits 4 \
+    --max-kv-size 260000 \
     >> server_vlm.log 2>&1 &
 
 SERVER_PID=$!

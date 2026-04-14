@@ -23,7 +23,7 @@ Patches applied before mlx_vlm.server starts:
        top_p=0.95        — nucleus sampling; no top_k so the exit token can always be sampled
        repetition_penalty=1.05 — discounts seen tokens, breaks runaway thinking loops
      GenerationParams.generation_kwargs() is patched to raise the default max_tokens
-     from mlx_vlm's 256 to 16384 — 256 is exhausted by thinking alone.
+     from mlx_vlm's 256 to 50000 — 256 is exhausted by thinking alone.
      model_fields_set is checked so explicit per-request values are never overridden.
      Thinking token mapping: thinking_start_token="<|think|>" (token 98) is used as
      the input-detection probe (it IS injected into the prompt by the chat template).
@@ -205,7 +205,7 @@ _orig_generation_kwargs = _server_mod.GenerationParams.shared_generation_kwargs
 _orig_generation_kwargs_full = _server_mod.VLMRequest.generation_kwargs
 
 _DEFAULT_THINKING_BUDGET = 12000
-_DEFAULT_MAX_TOKENS = 16384  # mlx_vlm default is 256, far too low with thinking enabled
+_DEFAULT_MAX_TOKENS = 50000  # mlx_vlm default is 256, far too low with thinking enabled
 # Sampling defaults tuned for Gemma 4 — balanced instruction following and reasoning.
 # model_fields_set is used to detect whether the client explicitly sent a value;
 # if not, we inject our default so the library default (temp=0.0) is never used.
@@ -246,7 +246,7 @@ def _patched_generation_kwargs(self):
 def _patched_generation_kwargs_full(self):
     kwargs = _orig_generation_kwargs_full(self)
     # mlx_vlm's DEFAULT_MAX_TOKENS is 256 — far too low with 12K thinking budget.
-    # Override when the client did not explicitly set max_tokens.
+    # Default to 50K (output budget) when the client did not explicitly set max_tokens.
     if "max_tokens" not in self.model_fields_set:
         kwargs["max_tokens"] = _DEFAULT_MAX_TOKENS
     return kwargs
