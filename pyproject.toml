@@ -7,3 +7,6 @@ dependencies = [
     "mlx-lm>=0.21.0",
     "mlx-vlm>=0.4.4",
 ]
+
+[tool.uv.sources]
+mlx-vlm = { path = "../mlx-vlm", editable = true }

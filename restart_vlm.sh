@@ -7,10 +7,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 LOCKDIR="$SCRIPT_DIR/.restart.lock"
 if ! mkdir "$LOCKDIR" 2>/dev/null; then
-    echo "Another restart is already running — skipping."
-    exit 0
+    # Lock exists — check if the owner process is still alive.
+    # If not (e.g. killed by SIGKILL), the lock is stale: clear it and proceed.
+    LOCK_PID_FILE="$LOCKDIR/pid"
+    if [ -f "$LOCK_PID_FILE" ] && kill -0 "$(cat "$LOCK_PID_FILE")" 2>/dev/null; then
+        echo "Another restart is already running — skipping."
+        exit 0
+    fi
+    echo "Clearing stale restart lock..."
+    rm -rf "$LOCKDIR"
+    mkdir "$LOCKDIR"
 fi
-trap 'rmdir "$LOCKDIR"' EXIT
+echo "$$" > "$LOCKDIR/pid"
+trap 'rm -rf "$LOCKDIR"' EXIT
 
 SERVER_PID_FILE="$SCRIPT_DIR/.server.pid"
 WARMUP_PID_FILE="$SCRIPT_DIR/.warmup.pid"
@@ -23,9 +32,8 @@ if [ -f "$WARMUP_PID_FILE" ]; then
     rm -f "$WARMUP_PID_FILE"
 fi
 
-# Kill previous server: first kill children (mlx multiprocessing workers whose
-# argv doesn't contain run_server_vlm.py and are invisible to pkill -f), then
-# kill the main process itself.
+# Kill previous server by saved PID: children first (MLX multiprocessing workers
+# not visible to pkill -f), then the main process.
 if [ -f "$SERVER_PID_FILE" ]; then
     OLD_PID=$(cat "$SERVER_PID_FILE")
     if [[ "$OLD_PID" =~ ^[0-9]+$ ]]; then
@@ -33,15 +41,25 @@ if [ -f "$SERVER_PID_FILE" ]; then
         kill "$OLD_PID" 2>/dev/null && echo "Stopped (PID $OLD_PID)." || echo "No running vlm server found."
     fi
     rm -f "$SERVER_PID_FILE"
-else
-    # Fallback: no PID file (first run or stale state)
-    pkill -f "run_server_vlm.py" 2>/dev/null && echo "Stopped." || echo "No running vlm server found."
 fi
 
-# Kill any remaining process holding port 8081.
+# Always sweep by name: catches orphan grandchildren, stale PID file misses,
+# and any duplicate run_server_vlm.py processes from double-invocations.
+pkill -f "run_server_vlm.py" 2>/dev/null || true
+
+# Give processes a moment to exit cleanly after SIGTERM.
+sleep 1
+
+# Force-kill any survivors.
+pkill -9 -f "run_server_vlm.py" 2>/dev/null || true
 lsof -ti tcp:8081 2>/dev/null | xargs kill -9 2>/dev/null || true
 
-sleep 2
+# Verify port is actually free before starting a new server.
+sleep 1
+if lsof -ti tcp:8081 2>/dev/null | grep -q .; then
+    echo "ERROR: port 8081 still in use — aborting restart."
+    exit 1
+fi
 
 # Rotate the log so tail -f shows only the current run.
 # Any orphaned processes with old FDs keep writing to the .bak inode; the new

@@ -670,13 +670,12 @@ dependencies = [
 requires-dist = [
     { name = "mlx", specifier = ">=0.22.0" },
     { name = "mlx-lm", specifier = ">=0.21.0" },
-    { name = "mlx-vlm", specifier = ">=0.4.4" },
+    { name = "mlx-vlm", editable = "../mlx-vlm" },
 ]
 
 [[package]]
 name = "mlx-vlm"
-version = "0.4.4"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../mlx-vlm" }
 dependencies = [
     { name = "datasets" },
     { name = "fastapi" },
@@ -691,10 +690,26 @@ dependencies = [
     { name = "transformers" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/94/ec/108aec30efb159940ea29d133d5d8ec14840edbec914869b46eaafac5552/mlx_vlm-0.4.4.tar.gz", hash = "sha256:3197e277c1be9ed1712ea04624df029e486f7747ad93e40e7bd1c9c771f8b179", size = 836370, upload-time = "2026-04-04T15:19:01.087Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/81/235518176c3c8230e5274e91346ecf940591f653e73b0daeb505fb37eea9/mlx_vlm-0.4.4-py3-none-any.whl", hash = "sha256:3ff86ea738ab1914dc1b07e4fa5d4cc34bec5909e540692cfad0af808af13c11", size = 1014936, upload-time = "2026-04-04T15:18:59.328Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "datasets", specifier = ">=2.19.1" },
+    { name = "fastapi", specifier = ">=0.95.1" },
+    { name = "gradio", marker = "extra == 'ui'", specifier = ">=5.19.0" },
+    { name = "miniaudio", specifier = ">=1.59" },
+    { name = "mlx", specifier = ">=0.30.0" },
+    { name = "mlx-cpu", marker = "extra == 'cpu'" },
+    { name = "mlx-cuda", marker = "extra == 'cuda'" },
+    { name = "mlx-lm", specifier = ">=0.31.0" },
+    { name = "numpy" },
+    { name = "opencv-python", specifier = ">=4.12.0.88" },
+    { name = "pillow", specifier = ">=10.3.0" },
+    { name = "requests", specifier = ">=2.31.0" },
+    { name = "tqdm", specifier = ">=4.66.2" },
+    { name = "transformers", specifier = ">=5.1.0" },
+    { name = "uvicorn" },
 ]
+provides-extras = ["ui", "cuda", "cpu"]
 
 [[package]]
 name = "multidict"
