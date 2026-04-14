@@ -44,7 +44,7 @@ from mlx_vlm.turboquant import _slice_state as _tq_slice
 
 # --- Patch 1: Prompt cache injection ---
 
-_DEFAULT_THINKING_BUDGET = 12000
+_DEFAULT_THINKING_BUDGET = 6000
 _DEFAULT_MAX_TOKENS = 50000
 _DEFAULT_TEMPERATURE = 0.9
 _DEFAULT_IMAGE_TEMPERATURE = 0.5
@@ -55,7 +55,9 @@ _prompt_cache_state = PromptCacheState()
 _orig_stream_generate = _gen_mod.stream_generate
 
 
-def _patched_stream_generate(model, processor, prompt, image=None, audio=None, **kwargs):
+def _patched_stream_generate(
+    model, processor, prompt, image=None, audio=None, **kwargs
+):
     global _prompt_cache_state
     if "prompt_cache_state" not in kwargs:
         kwargs["prompt_cache_state"] = _prompt_cache_state
@@ -63,7 +65,9 @@ def _patched_stream_generate(model, processor, prompt, image=None, audio=None, *
     if image is not None and kwargs.get("temperature") == _DEFAULT_TEMPERATURE:
         kwargs["temperature"] = _DEFAULT_IMAGE_TEMPERATURE
 
-    gen = _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs)
+    gen = _orig_stream_generate(
+        model, processor, prompt, image=image, audio=audio, **kwargs
+    )
     try:
         first = next(gen)
     except StopIteration:
@@ -75,7 +79,9 @@ def _patched_stream_generate(model, processor, prompt, image=None, audio=None, *
         )
         _prompt_cache_state = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_state
-        for result in _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs):
+        for result in _orig_stream_generate(
+            model, processor, prompt, image=image, audio=audio, **kwargs
+        ):
             if _generation_cancel.is_set():
                 return
             yield result
@@ -108,7 +114,10 @@ def _patched_get_cached_model(model_path, adapter_path=None):
     global _prompt_cache_state
     model_path = _MODEL_ALIASES.get(model_path, model_path)
     cache_key = (model_path, adapter_path)
-    if _server_mod.model_cache.get("cache_key") != cache_key and _server_mod.model_cache:
+    if (
+        _server_mod.model_cache.get("cache_key") != cache_key
+        and _server_mod.model_cache
+    ):
         print("Model changed — resetting prompt cache state.", flush=True)
         _prompt_cache_state = PromptCacheState()
     return _orig_get_cached_model(model_path, adapter_path)
@@ -158,6 +167,7 @@ _server_mod.VLMRequest.generation_kwargs = _patched_generation_kwargs_full
 
 # --- Patch 4 (pending upstream): TurboQuantMSEState shim ---
 
+
 class _TQMSEStateShim(_TQMSEState):
     """TurboQuantMSEState subclass that exposes .shape and slicing.
 
@@ -188,9 +198,13 @@ _orig_tq_update = _TurboQuantKVCache.update_and_fetch
 
 def _patched_tq_update(self, keys, values):
     result = _orig_tq_update(self, keys, values)
-    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
+    if isinstance(self.keys, _TQMSEState) and not isinstance(
+        self.keys, _TQMSEStateShim
+    ):
         self.keys = _TQMSEStateShim(*self.keys)
-    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
+    if isinstance(self.values, _TQMSEState) and not isinstance(
+        self.values, _TQMSEStateShim
+    ):
         self.values = _TQMSEStateShim(*self.values)
     return result
 
