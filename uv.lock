@@ -670,12 +670,12 @@ dependencies = [
 requires-dist = [
     { name = "mlx", specifier = ">=0.22.0" },
     { name = "mlx-lm", specifier = ">=0.21.0" },
-    { name = "mlx-vlm", editable = "../mlx-vlm" },
+    { name = "mlx-vlm", editable = "mlx-vlm" },
 ]
 
 [[package]]
 name = "mlx-vlm"
-source = { editable = "../mlx-vlm" }
+source = { editable = "mlx-vlm" }
 dependencies = [
     { name = "datasets" },
     { name = "fastapi" },

@@ -9,4 +9,4 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-mlx-vlm = { path = "../mlx-vlm", editable = true }
+mlx-vlm = { path = "./mlx-vlm", editable = true }
