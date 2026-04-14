@@ -42,53 +42,14 @@ from mlx_vlm.turboquant import TurboQuantMSEState as _TQMSEState
 from mlx_vlm.turboquant import _slice_state as _tq_slice
 
 
-# ---------------------------------------------------------------------------
-# Patch 4 (pending upstream): TurboQuantMSEState shim
-# ---------------------------------------------------------------------------
+# --- Patch 1: Prompt cache injection ---
 
-class _TQMSEStateShim(_TQMSEState):
-    """TurboQuantMSEState subclass that exposes .shape and slicing.
-
-    generate.py's cache trim code does:
-        cached_len = c.keys.shape[2]
-        c.keys = c.keys[:, :, :prefix_len, :]
-    TurboQuantMSEState is a NamedTuple with no .shape, causing AttributeError.
-    """
-
-    @property
-    def shape(self):
-        return (1, 1, self.norms.shape[2], 1)
-
-    def __getitem__(self, idx):
-        if (
-            isinstance(idx, tuple)
-            and len(idx) >= 3
-            and isinstance(idx[2], slice)
-            and idx[2].stop is not None
-        ):
-            sliced = _tq_slice(self, idx[2].stop)
-            return _TQMSEStateShim(*sliced)
-        return self
-
-
-_orig_tq_update = _TurboQuantKVCache.update_and_fetch
-
-
-def _patched_tq_update(self, keys, values):
-    result = _orig_tq_update(self, keys, values)
-    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
-        self.keys = _TQMSEStateShim(*self.keys)
-    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
-        self.values = _TQMSEStateShim(*self.values)
-    return result
-
-
-_TurboQuantKVCache.update_and_fetch = _patched_tq_update
-
-
-# ---------------------------------------------------------------------------
-# Patch 1: Prompt cache injection
-# ---------------------------------------------------------------------------
+_DEFAULT_THINKING_BUDGET = 12000
+_DEFAULT_MAX_TOKENS = 50000
+_DEFAULT_TEMPERATURE = 0.9
+_DEFAULT_IMAGE_TEMPERATURE = 0.5
+_DEFAULT_TOP_P = 0.95
+_DEFAULT_REPETITION_PENALTY = 1.05
 
 _prompt_cache_state = PromptCacheState()
 _orig_stream_generate = _gen_mod.stream_generate
@@ -131,9 +92,7 @@ _gen_mod.stream_generate = _patched_stream_generate
 _server_mod.stream_generate = _patched_stream_generate
 
 
-# ---------------------------------------------------------------------------
-# Patch 2: Cache reset on model change + model aliases
-# ---------------------------------------------------------------------------
+# --- Patch 2: Cache reset on model change ---
 
 _MODEL_ALIASES = {
     "gemma-4-26b-a4b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
@@ -158,16 +117,7 @@ def _patched_get_cached_model(model_path, adapter_path=None):
 _server_mod.get_cached_model = _patched_get_cached_model
 
 
-# ---------------------------------------------------------------------------
-# Patch 3: Sampling and generation defaults
-# ---------------------------------------------------------------------------
-
-_DEFAULT_THINKING_BUDGET = 12000
-_DEFAULT_MAX_TOKENS = 50000
-_DEFAULT_TEMPERATURE = 0.9
-_DEFAULT_IMAGE_TEMPERATURE = 0.5
-_DEFAULT_TOP_P = 0.95
-_DEFAULT_REPETITION_PENALTY = 1.05
+# --- Patch 3: Sampling and generation defaults ---
 
 _orig_template_kwargs = _server_mod.TemplateParams.template_kwargs
 _orig_generation_kwargs = _server_mod.GenerationParams.shared_generation_kwargs
@@ -206,9 +156,49 @@ _server_mod.GenerationParams.shared_generation_kwargs = _patched_generation_kwar
 _server_mod.VLMRequest.generation_kwargs = _patched_generation_kwargs_full
 
 
-# ---------------------------------------------------------------------------
-# Patch 5: Serializing middleware (concurrency + disconnect cancellation)
-# ---------------------------------------------------------------------------
+# --- Patch 4 (pending upstream): TurboQuantMSEState shim ---
+
+class _TQMSEStateShim(_TQMSEState):
+    """TurboQuantMSEState subclass that exposes .shape and slicing.
+
+    generate.py's cache trim code does:
+        cached_len = c.keys.shape[2]
+        c.keys = c.keys[:, :, :prefix_len, :]
+    TurboQuantMSEState is a NamedTuple with no .shape, causing AttributeError.
+    """
+
+    @property
+    def shape(self):
+        return (1, 1, self.norms.shape[2], 1)
+
+    def __getitem__(self, idx):
+        if (
+            isinstance(idx, tuple)
+            and len(idx) >= 3
+            and isinstance(idx[2], slice)
+            and idx[2].stop is not None
+        ):
+            sliced = _tq_slice(self, idx[2].stop)
+            return _TQMSEStateShim(*sliced)
+        return self
+
+
+_orig_tq_update = _TurboQuantKVCache.update_and_fetch
+
+
+def _patched_tq_update(self, keys, values):
+    result = _orig_tq_update(self, keys, values)
+    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
+        self.keys = _TQMSEStateShim(*self.keys)
+    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
+        self.values = _TQMSEStateShim(*self.values)
+    return result
+
+
+_TurboQuantKVCache.update_and_fetch = _patched_tq_update
+
+
+# --- Patch 5: Serializing middleware ---
 
 _CHAT_PATHS = {"/v1/chat/completions", "/chat/completions"}
 
