@@ -11,10 +11,10 @@ Patches applied before mlx_vlm.server starts:
      different model is loaded, preventing stale cache cross-contamination.
 
   3. Sampling and generation defaults tuned for Gemma 4
-     enable_thinking=True and thinking_budget=12000 are injected when the client
+     enable_thinking=True and thinking_budget=4000 are injected when the client
      does not send them explicitly (model_fields_set check).
-     temperature=0.9, top_p=0.95, repetition_penalty=1.05 replace the library
-     defaults (temp=0.0 greedy); vision requests automatically drop to 0.5.
+     temperature=1, top_p=0.95, top_k=64 replace the library defaults (temp=0.0
+     greedy); vision requests drop to 0.7 and disable thinking.
      max_tokens defaults to 50000 (mlx_vlm ships with 256, exhausted by thinking).
 
   4. TurboQuantMSEState shim (pending upstream fix)
@@ -44,12 +44,13 @@ from mlx_vlm.turboquant import _slice_state as _tq_slice
 
 # --- Patch 1: Prompt cache injection ---
 
-_DEFAULT_THINKING_BUDGET = 6000
+_DEFAULT_THINKING_BUDGET = 4000
 _DEFAULT_MAX_TOKENS = 50000
-_DEFAULT_TEMPERATURE = 0.9
-_DEFAULT_IMAGE_TEMPERATURE = 0.5
+_DEFAULT_TEMPERATURE = 1
+_DEFAULT_IMAGE_TEMPERATURE = 0.7
 _DEFAULT_TOP_P = 0.95
-_DEFAULT_REPETITION_PENALTY = 1.05
+_DEFAULT_TOP_K = 64
+_DEFAULT_REPETITION_PENALTY = 1
 
 _prompt_cache_state = PromptCacheState()
 _orig_stream_generate = _gen_mod.stream_generate
@@ -62,8 +63,10 @@ def _patched_stream_generate(
     if "prompt_cache_state" not in kwargs:
         kwargs["prompt_cache_state"] = _prompt_cache_state
 
-    if image is not None and kwargs.get("temperature") == _DEFAULT_TEMPERATURE:
-        kwargs["temperature"] = _DEFAULT_IMAGE_TEMPERATURE
+    if image is not None:
+        if kwargs.get("temperature") == _DEFAULT_TEMPERATURE:
+            kwargs["temperature"] = _DEFAULT_IMAGE_TEMPERATURE
+        kwargs["enable_thinking"] = False
 
     gen = _orig_stream_generate(
         model, processor, prompt, image=image, audio=audio, **kwargs
@@ -148,6 +151,8 @@ def _patched_generation_kwargs(self):
         kwargs["temperature"] = _DEFAULT_TEMPERATURE
     if "top_p" not in self.model_fields_set:
         kwargs["top_p"] = _DEFAULT_TOP_P
+    if "top_k" not in self.model_fields_set:
+        kwargs["top_k"] = _DEFAULT_TOP_K
     if self.repetition_penalty is None:
         kwargs["repetition_penalty"] = _DEFAULT_REPETITION_PENALTY
     return kwargs

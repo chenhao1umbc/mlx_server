@@ -73,8 +73,7 @@ nohup uv run python run_server_vlm.py \
     --port 8081 \
     --host 0.0.0.0 \
     --kv-quant-scheme turboquant \
-    --kv-bits 4 \
-    --max-kv-size 260000 \
+    --kv-bits 3.5 \
     >> server_vlm.log 2>&1 &
 
 SERVER_PID=$!
