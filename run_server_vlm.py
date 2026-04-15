@@ -77,7 +77,10 @@ def _has_images(messages):
         content = getattr(msg, "content", None)
         if isinstance(content, list):
             for item in content:
-                if isinstance(item, dict) and item.get("type") in ("image_url", "input_image"):
+                if isinstance(item, dict) and item.get("type") in (
+                    "image_url",
+                    "input_image",
+                ):
                     return True
     return False
 
@@ -99,7 +102,9 @@ def _patched_template_kwargs(self):
     kwargs = _orig_template_kwargs(self)
     messages = getattr(self, "messages", None)
     if bool(messages) and _has_images(messages):
-        kwargs["enable_thinking"] = False  # force off for images even if client requested it
+        kwargs["enable_thinking"] = (
+            False  # force off for images even if client requested it
+        )
     if self.thinking_budget is None:
         kwargs["thinking_budget"] = _DEFAULT_THINKING_BUDGET
     return kwargs
@@ -136,9 +141,13 @@ _orig_tq_update = _TurboQuantKVCache.update_and_fetch
 
 def _patched_tq_update(self, keys, values):
     result = _orig_tq_update(self, keys, values)
-    if isinstance(self.keys, _TQMSEState) and not isinstance(self.keys, _TQMSEStateShim):
+    if isinstance(self.keys, _TQMSEState) and not isinstance(
+        self.keys, _TQMSEStateShim
+    ):
         self.keys = _TQMSEStateShim(*self.keys)
-    if isinstance(self.values, _TQMSEState) and not isinstance(self.values, _TQMSEStateShim):
+    if isinstance(self.values, _TQMSEState) and not isinstance(
+        self.values, _TQMSEStateShim
+    ):
         self.values = _TQMSEStateShim(*self.values)
     return result
 
@@ -164,14 +173,18 @@ def _get_cache_for_prompt(prompt) -> PromptCacheState:
     return _prompt_cache_slots[fingerprint]
 
 
-def _patched_stream_generate(model, processor, prompt, image=None, audio=None, **kwargs):
+def _patched_stream_generate(
+    model, processor, prompt, image=None, audio=None, **kwargs
+):
     if "prompt_cache_state" not in kwargs:
         kwargs["prompt_cache_state"] = _get_cache_for_prompt(prompt)
 
     if image is not None and kwargs.get("temperature") == _DEFAULT_TEMPERATURE_TEXT:
         kwargs["temperature"] = _DEFAULT_TEMPERATURE_IMAGE
 
-    gen = _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs)
+    gen = _orig_stream_generate(
+        model, processor, prompt, image=image, audio=audio, **kwargs
+    )
     try:
         first = next(gen)
     except StopIteration:
@@ -185,7 +198,9 @@ def _patched_stream_generate(model, processor, prompt, image=None, audio=None, *
         fingerprint = prompt[:200] if isinstance(prompt, str) else id(prompt)
         _prompt_cache_slots[fingerprint] = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_slots[fingerprint]
-        for result in _orig_stream_generate(model, processor, prompt, image=image, audio=audio, **kwargs):
+        for result in _orig_stream_generate(
+            model, processor, prompt, image=image, audio=audio, **kwargs
+        ):
             if _generation_cancel.is_set():
                 return
             yield result
@@ -215,22 +230,11 @@ async def _serializing_middleware(scope, receive, send):
         await _orig_app(scope, receive, send)
         return
 
-    disconnected = asyncio.Event()
-
-    async def _watch_disconnect():
-        try:
-            while True:
-                msg = await receive()
-                if msg["type"] == "http.disconnect":
-                    disconnected.set()
-                    _generation_cancel.set()
-                    return
-        except Exception:
-            disconnected.set()
-            _generation_cancel.set()
+    disconnected = False
 
     async def _guarded_send(message):
-        if disconnected.is_set():
+        nonlocal disconnected
+        if disconnected:
             return
         if message["type"] == "http.response.start":
             headers = [
@@ -242,19 +246,15 @@ async def _serializing_middleware(scope, receive, send):
         try:
             await send(message)
         except Exception:
-            disconnected.set()
+            disconnected = True
+            _generation_cancel.set()
 
-    watcher = asyncio.create_task(_watch_disconnect())
     try:
         async with _generation_lock:
             _generation_cancel.clear()
             await _orig_app(scope, receive, _guarded_send)
-    finally:
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
+    except Exception:
+        pass
 
 
 _server_mod.app = _serializing_middleware
