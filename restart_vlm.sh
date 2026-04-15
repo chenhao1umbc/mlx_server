@@ -88,7 +88,7 @@ echo "PID: $SERVER_PID"
             echo "[warmup] Server healthy — loading model..." >> "$SCRIPT_DIR/server_vlm.log"
             curl -s http://localhost:8081/v1/chat/completions \
                 -H "Content-Type: application/json" \
-                -d '{"model":"gemma-4-26b-a4b-it-8bit","messages":[{"role":"user","content":"hi"}],"max_tokens":20,"stream":false}' \
+                -d '{"model":"models/gemma-4-26b-a4b-it-8bit","messages":[{"role":"user","content":"hi"}],"max_tokens":20,"stream":false}' \
                 >> "$SCRIPT_DIR/server_vlm.log" 2>&1
             echo "[warmup] Model ready." >> "$SCRIPT_DIR/server_vlm.log"
             break
