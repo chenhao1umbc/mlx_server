@@ -6,8 +6,8 @@ Patches applied before mlx_vlm.server starts:
      Maps short HF-style names to local model paths.
 
   2. Gemma 4 generation defaults
-     enable_thinking defaults to False (clients opt in per-request). Image requests force
-     enable_thinking=False regardless of client setting (detected via messages).
+     enable_thinking defaults to True for text requests; clients can override per-request.
+     Image requests force enable_thinking=False regardless of client setting (detected via messages).
      thinking_budget=4000, temperature=1, top_p=0.95, top_k=64, max_tokens=50000.
      Image requests: temperature drops to 0.7.
 
@@ -101,10 +101,11 @@ def _patched_generation_kwargs(self):
 def _patched_template_kwargs(self):
     kwargs = _orig_template_kwargs(self)
     messages = getattr(self, "messages", None)
-    if bool(messages) and _has_images(messages):
-        kwargs["enable_thinking"] = (
-            False  # force off for images even if client requested it
-        )
+    has_images = bool(messages) and _has_images(messages)
+    if has_images:
+        kwargs["enable_thinking"] = False  # force off for images even if client requested it
+    elif self.enable_thinking is None:
+        kwargs["enable_thinking"] = True  # default on for text
     if self.thinking_budget is None:
         kwargs["thinking_budget"] = _DEFAULT_THINKING_BUDGET
     return kwargs
