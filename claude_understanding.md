@@ -8,8 +8,9 @@ on Apple Silicon via MLX. Two clients connect to it:
 - **opencode** — coding assistant, uses streaming, sends `reasoning: true`
 - **hermes** — task agent, uses streaming (recently enabled), no explicit thinking params
 
-The server runs on port 8081. The model lives at `models/gemma-4-26b-a4b-it-8bit`.
-KV cache is compressed with TurboQuant (`--kv-bits 5`, software dequant path).
+The server runs on port 8081. The model lives at `models/gemma-4-26b-a4b-it-MLX-8bit-unsloth`
+(Unsloth-quantized variant). KV cache is compressed with TurboQuant (`--kv-bits 5`, software
+dequant path).
 
 ---
 
@@ -46,8 +47,9 @@ adding behavior that belongs in the server but isn't upstream yet.
 
 ### Patch 1: Model path aliases
 
-Maps short or HuggingFace-style model names to the actual local path:
-`"gemma-4-26b-a4b-it-8bit"` → `"models/gemma-4-26b-a4b-it-8bit"`, etc.
+Maps short or HuggingFace-style model names to the actual local path
+`models/gemma-4-26b-a4b-it-MLX-8bit-unsloth`. Aliases include `"gemma-4-26b-a4b-it-8bit"`,
+`"gemma-4-26b-8bit"`, `"mlx-community/gemma-4-26b-a4b-it-8bit"`, and `"gemma-4-26b-it-8bit"`.
 Clients (opencode, hermes) can use any of the aliases.
 
 ### Patch 2: Gemma 4 generation defaults
@@ -132,12 +134,13 @@ The server uses a fork of mlx-vlm (`chenhao1umbc/mlx-vlm`, branch `gemma4-fixes`
 than upstream. The fork adds:
 
 - **TurboQuant integration** (from upstream PRs #858 and #909)
-- **Gemma 4 thinking streaming fix**: thinking tokens arrive as `reasoning_content` deltas.
-  Original code buffered ALL thinking into a single chunk, emitting nothing until
-  `<channel|>` (THINK_END). Fixed to stream each token progressively via `delta_reasoning`.
-- **Thinking newline split fix**: chunks like `"thought\nThe"` caused opencode to drop the
-  "Thinking:" prefix for text after the `\n`. Fixed by splitting `delta_reasoning` at newline
-  boundaries with `re.split(r"(?<=\n)", ...)` and emitting one SSE event per segment.
+- **Gemma 4 thinking streaming — line-by-line emission**: Thinking tokens (`<|channel>` …
+  `<channel|>`) are buffered in `line_buffer`. One SSE `reasoning_content` event is emitted
+  per newline-terminated line; the partial last line is flushed at `<channel|>` (THINK_END)
+  or end-of-stream. This gives opencode one "Thinking:" label per line of thinking, not one
+  per word (per-token) and not one giant block (full-buffer). Two per-iteration flags drive
+  the logic: `reasoning_fragment` (set by all three branches of the state machine) and
+  `thinking_just_ended` (True only for the token that contains THINK_END).
 - **ThinkingBudgetCriteria gate fix**: on turn 2+, `input_ids` is trimmed by prompt cache
   (only new tokens remain), so the `<|think|>` gate token is missing and `enable_thinking`
   gets forced to False. Fixed by capturing `full_input_ids_list` before the cache trim and
@@ -155,7 +158,7 @@ than upstream. The fork adds:
 | `server_vlm.log.bak` | Previous run log |
 | `.server.pid` | PID of running server process |
 | `.warmup.pid` | PID of warmup subshell |
-| `models/gemma-4-26b-a4b-it-8bit/` | Model weights |
+| `models/gemma-4-26b-a4b-it-MLX-8bit-unsloth/` | Model weights (Unsloth-quantized) |
 | `mlx-vlm/` | Forked mlx-vlm subproject |
 
 ## Client Configuration
