@@ -44,7 +44,7 @@ _gen_mod = sys.modules["mlx_vlm.generate"]
 
 # --- Patch 1: Model path aliases ---
 
-which_model = "gemma-4-26b-a4b-it-MLX-8bit-unsloth" or "gemma-4-26b-a4b-it-8bit"
+which_model = "gemma-4-26b-a4b-it-MLX-8bit-unsloth"  # or "gemma-4-26b-a4b-it-8bit"
 _MODEL_ALIASES = {
     "gemma-4-26b-a4b-it-8bit": f"models/{which_model}",
     "gemma-4-26b-8bit": f"models/{which_model}",
