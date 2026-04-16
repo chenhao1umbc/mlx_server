@@ -22,10 +22,13 @@ Patches applied before mlx_vlm.server starts:
 
   5. Serializing middleware
      Prevents concurrent MLX generations (MLX is not thread-safe for generation).
-     Detects client disconnects and cancels the active generation.
+     Detects client disconnects via ASGI receive() channel (http.disconnect event)
+     rather than send() exceptions — uvicorn swallows socket errors internally and
+     never re-raises them to the ASGI send callable.
 """
 
 import asyncio
+import functools
 import sys
 import threading
 
@@ -226,34 +229,67 @@ _generation_cancel = threading.Event()
 _orig_app = _server_mod.app
 
 
+async def _mw_app_receive(receive, body_done):
+    msg = await receive()
+    if msg.get("type") == "http.disconnect":
+        body_done.set()
+        _generation_cancel.set()
+    elif msg.get("type") == "http.request" and not msg.get("more_body", False):
+        body_done.set()
+    return msg
+
+
+async def _mw_watch_disconnect(receive, body_done):
+    await body_done.wait()
+    msg = await receive()
+    if msg.get("type") == "http.disconnect":
+        _generation_cancel.set()
+
+
+async def _mw_strip_send(send, message):
+    if message["type"] == "http.response.start":
+        headers = [
+            (n, v)
+            for n, v in message.get("headers", [])
+            if n.lower() != b"content-length"
+        ]
+        message = {**message, "headers": headers}
+    await send(message)
+    # Yield to the event loop so asyncio can process TCP disconnect events.
+    # Without this, the generation loop (synchronous MLX) never suspends and
+    # connection_lost() is never called, leaving the watcher stuck on receive().
+    await asyncio.sleep(0)
+
+
 async def _serializing_middleware(scope, receive, send):
     if scope["type"] != "http" or scope.get("path") not in _CHAT_PATHS:
         await _orig_app(scope, receive, send)
         return
 
-    disconnected = False
-
-    async def _guarded_send(message):
-        nonlocal disconnected
-        if disconnected:
-            return
-        if message["type"] == "http.response.start":
-            headers = [
-                (n, v)
-                for n, v in message.get("headers", [])
-                if n.lower() != b"content-length"
-            ]
-            message = {**message, "headers": headers}
-        try:
-            await send(message)
-        except Exception:
-            disconnected = True
-            _generation_cancel.set()
-
+    # body_done is set once the full request body is received.
+    # After that the app never calls receive() again, so _mw_watch_disconnect
+    # can safely call receive() to wait for http.disconnect.
+    # NOTE: uvicorn swallows socket errors and never re-raises them to the ASGI
+    # send callable, so we must use the receive channel for disconnect detection.
+    body_done = asyncio.Event()
+    watcher = asyncio.ensure_future(
+        _mw_watch_disconnect(receive, body_done)
+    )
     try:
         async with _generation_lock:
             _generation_cancel.clear()
-            await _orig_app(scope, receive, _guarded_send)
+            try:
+                await _orig_app(
+                    scope,
+                    functools.partial(_mw_app_receive, receive, body_done),
+                    functools.partial(_mw_strip_send, send),
+                )
+            finally:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
     except Exception:
         pass
 
