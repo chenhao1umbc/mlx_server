@@ -1,102 +1,166 @@
-# TurboQuant KV Cache — Technical Understanding
+# Project Understanding: MLX-VLM Server
 
-## What TurboQuant Does
+## What This Is
 
-KV cache stores keys and values for every token at every layer. At 200K context,
-this dominates memory. TurboQuant compresses K/V tensors before storing them,
-trading a small amount of attention quality for large memory savings.
+A local OpenAI-compatible inference server for Gemma 4 26B (MoE, 8-bit quantized) running
+on Apple Silicon via MLX. Two clients connect to it:
 
-fp16 baseline: each K or V element is 2 bytes.
-3.5-bit TurboQuant: ~0.44 bytes/element → 4.5x compression.
+- **opencode** — coding assistant, uses streaming, sends `reasoning: true`
+- **hermes** — task agent, uses streaming (recently enabled), no explicit thinking params
 
-## Bit Width Options in mlx-vlm turboquant.py
+The server runs on port 8081. The model lives at `models/gemma-4-26b-a4b-it-8bit`.
+KV cache is compressed with TurboQuant (`--kv-bits 5`, software dequant path).
 
-`_validate_bits` accepts any integer or .5 step ≥ 1 (1, 1.5, 2, 2.5, 3, 3.5, 4, ...).
+---
 
-For integer bits, `_build_codec` uses `_TurboQuantMSECodec`.
-For fractional bits, keys use `floor(bits)` and values use `ceil(bits)` — both as
-integer MSE codecs (no SplitCodec in the KV cache path).
+## restart_vlm.sh
 
-### Metal kernel availability
+Shell script to stop the old server and start a fresh one. Key behaviors:
 
-Fast fused Metal kernel requires `32 % bits == 0`:
-- Fast (Metal): 1, 2, 4, 8-bit
-- Software dequant: 3, 5, 6, 7-bit and all fractional (since key uses floor)
+**Restart lock** (`mkdir .restart.lock`): prevents double-invocations. Stale locks (from
+killed processes) are auto-cleared by checking if the PID is still alive.
 
-At 3.5-bit: keys=3 (software), values=4 (Metal). Mixed.
-At 5-bit: both keys and values are 5-bit (software). No Metal.
-At 4-bit: both keys and values are 4-bit (Metal). Fast.
+**Kill sequence**:
+1. Kill the previous warmup subshell (stale curl fires accumulate otherwise)
+2. Kill child processes of the old server PID first (MLX workers aren't visible to `pkill -f`)
+3. Kill the main process by saved PID
+4. Sweep by name (`pkill -f run_server_vlm.py`) — catches orphans and duplicates
+5. SIGTERM, sleep 1, SIGKILL survivors, free port 8081
 
-## Quality vs Bits — The Correct Mental Model
+**Log rotation**: moves `server_vlm.log` to `.bak` before starting. Orphaned processes with
+old FDs keep writing to the stale inode; the new server gets a clean file.
 
-The general rule is monotonic: more bits = less quantization error = better quality.
-This holds at D=128 (Llama head dim):
+**Warmup**: after the server becomes healthy (`/health` 200 OK), sends one dummy inference
+(`"hi"`, `max_tokens=20`, non-streaming) to load the model weights and JIT-compile the Metal
+kernels. Without this, the first real user request bears the full ~30-45s load penalty.
 
-| Bits | PPL increase (Llama 3.1 8B) |
-|------|-----------------------------|
-| 4-bit | +1.4% |
-| 3.5-bit | +6.7% |
-| 3-bit | +8.6% |
-| 2.5-bit | +35% |
+**Interactive detection**: tails `server_vlm.log` only when stdout is a TTY (`-t 1`), so
+cron/script invocations don't hang.
 
-**4-bit is NOT lossless.** "Near-lossless" means small degradation (~1-3%), not zero.
-5-bit would be better quality than 4-bit, and closer to fp16.
+---
 
-### Why Gemma 3-bit appeared BETTER than fp16 (-1.1% PPL)
+## run_server_vlm.py — The Five Patches
 
-This is a special case for V2 3-bit rot+QJL at D=256 (Gemma head dim):
-- Random rotation distributes outlier channels across all dimensions
-- QJL residual correction adds controlled noise
-- Together they act as a **regularizer** — they smooth the attention score
-  distribution in a way that happens to reduce perplexity on the eval set
-- This does NOT mean 3-bit is "better than fp16" in general; it is a
-  measurement artifact of the regularization effect at large head dimensions
+This file monkey-patches `mlx_vlm.server` and `mlx_vlm.generate` before starting the server,
+adding behavior that belongs in the server but isn't upstream yet.
 
-At D=128, no such effect — monotonic relationship holds.
+### Patch 1: Model path aliases
 
-## Performance vs Context Length
+Maps short or HuggingFace-style model names to the actual local path:
+`"gemma-4-26b-a4b-it-8bit"` → `"models/gemma-4-26b-a4b-it-8bit"`, etc.
+Clients (opencode, hermes) can use any of the aliases.
 
-Benchmarks in turboquant_mlx README measured throughput at T=512–8192.
-No direct benchmarks exist for T=200K in this implementation.
+### Patch 2: Gemma 4 generation defaults
 
-### What scales linearly with context length
+Overrides `GenerationParams.shared_generation_kwargs` and `TemplateParams.template_kwargs`
+to inject sensible defaults when the client doesn't specify them:
 
-Memory savings: proportional to T. At T=200K:
-- fp16 KV per layer: 200K × 2 (K+V) × 2 bytes × head_dim × n_heads
-- 3.5-bit saves ~4.5x → the difference between fitting in RAM and OOM for Gemma 4 26B
+- `temperature=1.0`, `top_p=0.95`, `top_k=64`, `max_tokens=50000`
+- `enable_thinking=True` for text requests (default on)
+- `enable_thinking=False` forced for image requests (detected by scanning `messages` for
+  `image_url` / `input_image` content items)
+- `thinking_budget=4000` when not set by client
+- Image requests: `temperature` drops to 0.7
 
-### Quality at long contexts
+Only applies defaults when the field was not explicitly set by the client (`model_fields_set`
+check), so per-request overrides still work.
 
-K/V entries from 190K tokens ago receive very low attention weights (softmax
-denominator grows with T). Their quantization error is weighted down proportionally.
-In practice, long-range quantization errors have less impact on output than
-short-range ones. No formal benchmarks — this is a reasoned inference.
+### Patch 3: TurboQuantMSEState shim
 
-### Throughput at long contexts
+`generate.py`'s KV cache trim code does `c.keys.shape[2]` and `c.keys[:,:,:n,:]`.
+`TurboQuantMSEState` has no `.shape` attribute and no `__getitem__`, causing `AttributeError`
+at runtime.
 
-At T=8192, V2 3-bit rot+QJL is ~30% of fp16 speed (bandwidth bound, not compute).
-At T=200K, the KV cache does not fit in L2/L3 cache regardless — all paths become
-memory-bandwidth bound. Compressed caches with Metal kernels (2-bit, 4-bit) should
-maintain their speed advantage over fp16 since they move less data from unified memory.
+Fix: `_TQMSEStateShim` subclasses `TurboQuantMSEState` and adds:
+- `.shape` property returning `(1, 1, norms.shape[2], 1)` — the T dimension is what matters
+- `__getitem__` that detects `[:,:,:n,:]` slicing and calls `_tq_slice(self, n)` to truncate
 
-## Current Server Configuration
+Applied lazily via `_patched_tq_update`: wraps `TurboQuantKVCache.update_and_fetch` and
+upgrades any raw `TurboQuantMSEState` to a shim after the first update.
 
-`--kv-bits 5`: integer, software dequant only, slightly better quality than 4-bit,
-no Metal kernel acceleration. Reasonable choice if memory is not the bottleneck
-and quality matters more than generation speed.
+### Patch 4: Prompt cache injection
 
-`--kv-bits 3.5` (prior setting): best quality-to-compression per paper for D=256.
-Keys=3-bit (software), values=4-bit (Metal). ~4.5x compression, ~+2% PPL.
+`stream_generate()` accepts `prompt_cache_state` for KV prefix reuse, but the server never
+passes one — every call rebuilds from scratch.
 
-`--kv-bits 4`: both Metal, ~3.6x compression, ~+3% PPL for Gemma, fastest.
+Fix: maintain a dict of up to 4 `PromptCacheState` slots keyed by the first 200 chars of the
+formatted prompt (conversation fingerprint). Each new request reuses the matching slot, so
+multi-turn conversations get prefix cache hits. Slots are evicted FIFO when full (4 slots
+covers opencode + hermes each with a few active conversations).
 
-## TurboQuantKVCache in mlx-vlm vs turboquant_mlx
+If cache reuse throws (e.g. shape mismatch after model reload), the specific slot is reset
+and the generation is retried from scratch.
 
-`turboquant_mlx/` is the standalone reference implementation (V2/V3 paths,
-Lloyd-Max codebooks, full benchmark suite).
+### Patch 5: Serializing middleware
 
-`mlx-vlm/mlx_vlm/turboquant.py` is the mlx-vlm integration, using the MSE
-codec path only (`_TurboQuantMSECodec`). It does not expose the Lloyd-Max
-(V3) path. The `_SplitCodec` exists in turboquant.py but is NOT used by
-`TurboQuantKVCache._ensure_codecs` — fractional bits split into floor/ceil
-integer codecs instead.
+Two problems solved:
+
+**Serialization**: MLX is not thread-safe for concurrent generation. An `asyncio.Lock`
+(`_generation_lock`) ensures only one `/v1/chat/completions` request generates at a time.
+The `_generation_cancel` threading Event lets the generator check for cancellation between
+tokens.
+
+**Disconnect detection**: When a client disconnects mid-generation, the GPU should stop
+immediately. Two implementation traps to know:
+
+1. **`send()` exceptions don't work**: uvicorn catches socket errors internally
+   (`socket.send() raised exception.` in logs) and never re-raises them to the ASGI `send`
+   callable. Catching exceptions from `await send(message)` is unreliable.
+
+2. **`receive()` works but needs an event loop tick**: uvicorn's `receive()` returns
+   `{"type": "http.disconnect"}` when `connection_lost()` fires. But `connection_lost()` is
+   triggered by asyncio's I/O polling, which only happens when the event loop is idle. The
+   MLX generation loop is synchronous (no awaits), so the event loop never idles.
+
+Solution:
+- `_mw_app_receive`: wraps the ASGI `receive` for the app; sets `body_done` once the full
+  request body arrives (`more_body=False`), so the watcher knows it's safe to call `receive()`
+- `_mw_watch_disconnect`: background task that waits for `body_done`, then calls `receive()`
+  once — this blocks until the client disconnects, then sets `_generation_cancel`
+- `_mw_strip_send`: wraps ASGI `send`; strips `content-length` (required for streaming) and
+  adds `await asyncio.sleep(0)` after every chunk. This single-tick yield lets asyncio process
+  pending I/O events (including `connection_lost()`), unblocking the watcher.
+
+The watcher is started before the lock is acquired (so it runs while waiting), and cancelled
+in the `finally` block when the request completes normally.
+
+---
+
+## Fork: mlx-vlm/mlx_vlm/
+
+The server uses a fork of mlx-vlm (`chenhao1umbc/mlx-vlm`, branch `gemma4-fixes`) rather
+than upstream. The fork adds:
+
+- **TurboQuant integration** (from upstream PRs #858 and #909)
+- **Gemma 4 thinking streaming fix**: thinking tokens arrive as `reasoning_content` deltas.
+  Original code buffered ALL thinking into a single chunk, emitting nothing until
+  `<channel|>` (THINK_END). Fixed to stream each token progressively via `delta_reasoning`.
+- **Thinking newline split fix**: chunks like `"thought\nThe"` caused opencode to drop the
+  "Thinking:" prefix for text after the `\n`. Fixed by splitting `delta_reasoning` at newline
+  boundaries with `re.split(r"(?<=\n)", ...)` and emitting one SSE event per segment.
+- **ThinkingBudgetCriteria gate fix**: on turn 2+, `input_ids` is trimmed by prompt cache
+  (only new tokens remain), so the `<|think|>` gate token is missing and `enable_thinking`
+  gets forced to False. Fixed by capturing `full_input_ids_list` before the cache trim and
+  using it for the gate check.
+
+---
+
+## Key Files and Paths
+
+| Path | Purpose |
+|------|---------|
+| `restart_vlm.sh` | Stop + start server with all flags |
+| `run_server_vlm.py` | Patches + server entry point |
+| `server_vlm.log` | Current run log (rotated on restart) |
+| `server_vlm.log.bak` | Previous run log |
+| `.server.pid` | PID of running server process |
+| `.warmup.pid` | PID of warmup subshell |
+| `models/gemma-4-26b-a4b-it-8bit/` | Model weights |
+| `mlx-vlm/` | Forked mlx-vlm subproject |
+
+## Client Configuration
+
+- **opencode**: `~/.config/opencode/opencode.json` — streaming, `reasoning: true`,
+  `interleaved: {field: "reasoning_content"}`
+- **hermes**: `~/.hermes/config.yaml` — streaming enabled, `show_reasoning: true`,
+  `reasoning_effort: medium`
