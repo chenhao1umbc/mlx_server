@@ -44,11 +44,12 @@ _gen_mod = sys.modules["mlx_vlm.generate"]
 
 # --- Patch 1: Model path aliases ---
 
+which_model = "gemma-4-26b-a4b-it-MLX-8bit-unsloth" or "gemma-4-26b-a4b-it-8bit"
 _MODEL_ALIASES = {
-    "gemma-4-26b-a4b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
-    "gemma-4-26b-8bit": "models/gemma-4-26b-a4b-it-8bit",
-    "mlx-community/gemma-4-26b-a4b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
-    "gemma-4-26b-it-8bit": "models/gemma-4-26b-a4b-it-8bit",
+    "gemma-4-26b-a4b-it-8bit": f"models/{which_model}",
+    "gemma-4-26b-8bit": f"models/{which_model}",
+    "mlx-community/gemma-4-26b-a4b-it-8bit": f"models/{which_model}",
+    "gemma-4-26b-it-8bit": f"models/{which_model}",
 }
 
 _orig_get_cached_model = _server_mod.get_cached_model
@@ -106,7 +107,9 @@ def _patched_template_kwargs(self):
     messages = getattr(self, "messages", None)
     has_images = bool(messages) and _has_images(messages)
     if has_images:
-        kwargs["enable_thinking"] = False  # force off for images even if client requested it
+        kwargs["enable_thinking"] = (
+            False  # force off for images even if client requested it
+        )
     elif self.enable_thinking is None:
         kwargs["enable_thinking"] = True  # default on for text
     if self.thinking_budget is None:
@@ -272,9 +275,7 @@ async def _serializing_middleware(scope, receive, send):
     # NOTE: uvicorn swallows socket errors and never re-raises them to the ASGI
     # send callable, so we must use the receive channel for disconnect detection.
     body_done = asyncio.Event()
-    watcher = asyncio.ensure_future(
-        _mw_watch_disconnect(receive, body_done)
-    )
+    watcher = asyncio.ensure_future(_mw_watch_disconnect(receive, body_done))
     try:
         async with _generation_lock:
             _generation_cancel.clear()
