@@ -68,6 +68,9 @@ to inject sensible defaults when the client doesn't specify them:
 - `enable_thinking=True` for text requests (default on)
 - `enable_thinking=False` forced for image requests (detected by scanning `messages` for
   `image_url` / `input_image` content items)
+- `enable_thinking=False` forced when any `role=tool` message is present — the model
+  already thought before making the tool call; leaving thinking on caused it to loop on
+  empty `<|channel>thought\n<channel|>` blocks instead of generating content
 - `thinking_budget=4000` when not set by client
 - Image requests: `temperature` drops to 0.7
 
@@ -149,18 +152,25 @@ than upstream. The fork adds:
   the logic: `reasoning_fragment` (set by all three branches of the state machine) and
   `thinking_just_ended` (True only for the token that contains THINK_END).
 
-- **Streaming state machine — two fixed bugs**:
+- **Streaming state machine — three fixed bugs**:
   1. *`elif` overwrite*: the THINK_START block set `in_thinking=True`, then a separate
      `elif in_thinking:` branch immediately overwrote `reasoning_fragment` with the full
      raw chunk text (including the `<|channel>` marker). Fixed by making THINK_START,
      THINK_END, and mid-thinking branches a single `if/elif/elif` chain so they are
      mutually exclusive.
-  2. *Same-chunk transition*: when thinking ends and a tool call starts in the same token
-     chunk (e.g. `"…/tmp/.<channel|><|tool_call>call:bash{…}"`), the `after` fragment from
-     the THINK_END split was assigned to `delta_content` before the tool-call detector ran,
-     leaking `<|tool_call>call:bash{…}` as visible content. Fixed by checking
+  2. *Same-chunk transition (think→tool)*: when thinking ends and a tool call starts in the
+     same token chunk (e.g. `"…/tmp/.<channel|><|tool_call>call:bash{…}"`), the `after`
+     fragment from the THINK_END split was assigned to `delta_content` before the tool-call
+     detector ran, leaking `<|tool_call>call:bash{…}` as visible content. Fixed by checking
      `_TOOL_CALL_START in after` inside the THINK_END handler and setting `in_tool_call=True`
      immediately.
+  3. *Same-chunk start+end*: on tool-call retries, the model generates a short thinking
+     block + tool call all in one chunk (e.g. `<|channel>thought\n<channel|><|tool_call>…`).
+     The `if/elif` chain only fired THINK_START and skipped THINK_END (an `elif`), so
+     `reasoning_fragment` was set to the full `after` string including raw `<channel|>` and
+     `<|tool_call>` markers. These accumulated in `line_buffer` and flushed at end-of-stream
+     as `reasoning_content`. Fixed by checking for THINK_END inside the THINK_START branch
+     and handling it inline before falling through.
 
 - **Tool call suppression in streaming**: `_TOOL_CALL_START = "<|tool_call>"` and
   `_TOOL_CALL_END = "<tool_call|>"` are now tracked with an `in_tool_call` state flag.
@@ -192,20 +202,27 @@ The online API (OpenRouter) does convert typed paths to base64 before sending. T
 provider does not. Workaround: use opencode's explicit attachment UI (drag-drop or
 attachment button) rather than typing paths.
 
-### hermes — tool name mismatch (`duckduckgo-search` vs hermes toolset)
+### hermes — `duckduckgo-search` tool availability
 
-The model generates `<|tool_call>call:duckduckgo-search{…}` (a name it learned from
-training data) but hermes's available tools depend on the active toolset. The `web_search`
-tool exists in hermes's `toolsets.py` but is only enabled in sessions that include the
-`"web"` or `"search"` toolset. A default `hermes chat` session doesn't include it.
+`duckduckgo-search` is available in hermes's `research` toolset but NOT in the default
+`hermes chat` session. A default session produces "Unknown tool: duckduckgo-search" errors
+when the model tries to call it.
 
-When the model's tool call fails ("Tool 'duckduckgo-search' does not exist"), hermes
-feeds the error back but the model ignores it and hallucinates a response. The retry
-logic exists in hermes (`_invalid_tool_retries`) but doesn't help when the model doesn't
-self-correct.
+For web/search tasks use `hermes chat --toolset research` (or `web`/`browser`).
 
-Correct approach for web tasks: use `hermes chat --toolset web` or `--toolset browser`
-to ensure `web_search` or browser tools are in scope.
+### hermes — empty-thinking loop after tool results (fixed)
+
+After a tool call returned results, the model entered an infinite loop generating empty
+`<|channel>thought\n<channel|>` blocks with no content. Hermes detected "thinking-only
+response" and retried (up to 2/2), then gave up and displayed raw marker text as the
+final response.
+
+Root cause: `enable_thinking=True` on the turn after a tool result — the model kept
+"thinking" about whether to act rather than committing to content.
+
+Fix: `run_server_vlm.py` now forces `enable_thinking=False` whenever any `role=tool`
+message is present. The model already thought before making the tool call; it doesn't
+need to think again after receiving results.
 
 ---
 
