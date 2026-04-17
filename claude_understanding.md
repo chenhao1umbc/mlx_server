@@ -68,9 +68,6 @@ to inject sensible defaults when the client doesn't specify them:
 - `enable_thinking=True` for text requests (default on)
 - `enable_thinking=False` forced for image requests (detected by scanning `messages` for
   `image_url` / `input_image` content items)
-- `enable_thinking=False` forced when any `role=tool` message is present — the model
-  already thought before making the tool call; leaving thinking on caused it to loop on
-  empty `<|channel>thought\n<channel|>` blocks instead of generating content
 - `thinking_budget=4000` when not set by client
 - Image requests: `temperature` drops to 0.7
 
@@ -210,19 +207,16 @@ when the model tries to call it.
 
 For web/search tasks use `hermes chat --toolset research` (or `web`/`browser`).
 
-### hermes — empty-thinking loop after tool results (fixed)
+### hermes — tool calls silently ignored (fixed)
 
-After a tool call returned results, the model entered an infinite loop generating empty
-`<|channel>thought\n<channel|>` blocks with no content. Hermes detected "thinking-only
-response" and retried (up to 2/2), then gave up and displayed raw marker text as the
-final response.
+The server was returning `finish_reason: "stop"` even when tool calls were present in the
+final SSE chunk. Hermes (and any OpenAI-spec client) checks `finish_reason == "tool_calls"`
+to decide whether to extract and execute tool calls. With `"stop"`, tool calls were ignored,
+hermes saw only reasoning content and no response, and classified it as "thinking-only
+response", triggering its prefill retry loop.
 
-Root cause: `enable_thinking=True` on the turn after a tool result — the model kept
-"thinking" about whether to act rather than committing to content.
-
-Fix: `run_server_vlm.py` now forces `enable_thinking=False` whenever any `role=tool`
-message is present. The model already thought before making the tool call; it doesn't
-need to think again after receiving results.
+Fix: `mlx-vlm/mlx_vlm/server.py` now sets `finish_reason = "tool_calls"` when
+`tool_calls["calls"]` is non-empty, for both streaming and non-streaming paths.
 
 ---
 
