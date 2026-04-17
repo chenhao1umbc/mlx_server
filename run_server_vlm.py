@@ -174,6 +174,19 @@ def _has_images(messages):
     return False
 
 
+def _has_tool_results(messages):
+    """True if any role=tool message is present.
+
+    The model already thought before the tool call; forcing thinking off after
+    tool results prevents it from looping on empty thinking blocks instead of
+    generating actual content.
+    """
+    for msg in messages:
+        if getattr(msg, "role", None) == "tool":
+            return True
+    return False
+
+
 def _patched_generation_kwargs(self):
     kwargs = _orig_generation_kwargs(self)
     if "temperature" not in self.model_fields_set:
@@ -191,10 +204,9 @@ def _patched_template_kwargs(self):
     kwargs = _orig_template_kwargs(self)
     messages = getattr(self, "messages", None)
     has_images = bool(messages) and _has_images(messages)
-    if has_images:
-        kwargs["enable_thinking"] = (
-            False  # force off for images even if client requested it
-        )
+    has_tool_results = bool(messages) and _has_tool_results(messages)
+    if has_images or has_tool_results:
+        kwargs["enable_thinking"] = False
     elif self.enable_thinking is None:
         kwargs["enable_thinking"] = True  # default on for text
     if self.thinking_budget is None:
