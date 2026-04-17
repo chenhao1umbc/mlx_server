@@ -92,10 +92,19 @@ upgrades any raw `TurboQuantMSEState` to a shim after the first update.
 `stream_generate()` accepts `prompt_cache_state` for KV prefix reuse, but the server never
 passes one — every call rebuilds from scratch.
 
-Fix: maintain a dict of up to 4 `PromptCacheState` slots keyed by the first 200 chars of the
-formatted prompt (conversation fingerprint). Each new request reuses the matching slot, so
-multi-turn conversations get prefix cache hits. Slots are evicted FIFO when full (4 slots
-covers opencode + hermes each with a few active conversations).
+Fix: maintain a dict of up to 4 `PromptCacheState` slots keyed by `hash(prompt[-400:])`
+(hash of last 400 chars). Each new request reuses the matching slot, so multi-turn
+conversations get prefix cache hits. Slots are evicted FIFO when full (4 slots covers
+opencode + hermes each with a few active conversations).
+
+**Fingerprint trap**: using `prompt[:200]` (first 200 chars) caused collisions in multi-turn
+conversations — all turns share the same system prompt and early history, so different turns
+hashed to the same slot. The wrong KV state was reused, causing the model to generate reasoning
+content from a previous turn (e.g., weather question's reasoning appearing in the good news
+response). Fixed by keying on the tail of the prompt (`prompt[-400:]`), which always contains
+the current user message and is unique per turn. Full-string hash (`hash(prompt)`) was
+considered but is O(n) on 100k-token prompts; `hash(prompt[-400:])` is O(400) — constant
+time — with equivalent collision resistance for our use case.
 
 If cache reuse throws (e.g. shape mismatch after model reload), the specific slot is reset
 and the generation is retried from scratch.
@@ -168,6 +177,12 @@ than upstream. The fork adds:
      `<|tool_call>` markers. These accumulated in `line_buffer` and flushed at end-of-stream
      as `reasoning_content`. Fixed by checking for THINK_END inside the THINK_START branch
      and handling it inline before falling through.
+  4. *Consecutive tool calls leak*: when the model generates two tool calls back-to-back
+     (`<|tool_call>A<tool_call|><|tool_call>B<tool_call|>`), the TOOL_CALL_END handler
+     split on the first `<tool_call|>` and emitted `after = "<|tool_call>B…"` as
+     `delta_content`, leaking the second raw tool call as visible text. Fixed by checking
+     if `after` starts with `_TOOL_CALL_START` and re-entering `in_tool_call=True` instead
+     of emitting.
 
 - **Tool call suppression in streaming**: `_TOOL_CALL_START = "<|tool_call>"` and
   `_TOOL_CALL_END = "<tool_call|>"` are now tracked with an `in_tool_call` state flag.
