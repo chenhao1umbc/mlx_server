@@ -32,7 +32,10 @@ import functools
 import sys
 import threading
 
+import json
+
 import mlx_vlm.generate  # ensure submodule is in sys.modules
+from mlx_vlm.prompt_utils import apply_chat_template as _orig_apply_chat_template
 import mlx_vlm.server as _server_mod
 from mlx_vlm.generate import PromptCacheState
 from mlx_vlm.turboquant import TurboQuantKVCache as _TurboQuantKVCache
@@ -40,6 +43,88 @@ from mlx_vlm.turboquant import TurboQuantMSEState as _TQMSEState
 from mlx_vlm.turboquant import _slice_state as _tq_slice
 
 _gen_mod = sys.modules["mlx_vlm.generate"]
+# --- Patch 0: Normalize OpenAI tool messages to Gemma 4 tool_responses ---
+# OpenAI format: assistant message has tool_calls, followed by role=tool messages.
+# Gemma 4 format: tool_responses are nested inside the assistant message.
+# Without this, role=tool renders as <turn|><|turn>tool\n... which starts a
+# fresh model turn and the model hallucinates instead of using the tool result.
+
+def _normalize_tool_messages(messages):
+    """Convert OpenAI role=tool messages into Gemma 4 tool_responses.
+
+    OpenAI sends tool results as separate messages:
+        {"role": "assistant", "tool_calls": [{"id": "call_abc", ...}]}
+        {"role": "tool", "tool_call_id": "call_abc", "content": "..."}
+
+    Gemma 4 expects tool_responses nested in the assistant message:
+        {"role": "assistant", "tool_calls": [...],
+         "tool_responses": [{"name": "func", "response": {...}}]}
+    """
+    if not isinstance(messages, list):
+        return messages
+
+    # Build a map from tool_call_id -> assistant message index
+    id_to_assistant = {}
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                tc_id = tc.get("id", "") or tc.get("function", {}).get("name", "")
+                if tc_id:
+                    id_to_assistant[tc_id] = i
+
+    if not id_to_assistant:
+        return messages  # No tool calls — nothing to normalize
+
+    # Collect role=tool messages to remove after injecting
+    to_remove = []
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "tool":
+            tc_id = msg.get("tool_call_id", "")
+            if tc_id in id_to_assistant:
+                aidx = id_to_assistant[tc_id]
+                assistant = messages[aidx]
+                if "tool_responses" not in assistant:
+                    assistant["tool_responses"] = []
+
+                content_text = msg.get("content", "")
+                # Truncate very large tool results (e.g. binary file reads) that
+                # would flood the context and confuse the model.
+                _MAX_TOOL_RESULT = 4000
+                if len(content_text) > _MAX_TOOL_RESULT:
+                    content_text = content_text[:_MAX_TOOL_RESULT] + "\n...[truncated]"
+                # Try to parse as JSON; fall back to plain string
+                try:
+                    parsed = json.loads(content_text)
+                except Exception:
+                    parsed = content_text
+
+                # Extract function name from the matching tool_call
+                func_name = ""
+                for tc in assistant.get("tool_calls", []):
+                    tc_id_in_tc = tc.get("id", "")
+                    if tc_id_in_tc == tc_id:
+                        func_name = tc.get("function", {}).get("name", "")
+                        break
+
+                assistant["tool_responses"].append({
+                    "name": func_name,
+                    "response": parsed,
+                })
+                to_remove.append(i)
+
+    if not to_remove:
+        return messages
+
+    # Return a new list without the role=tool messages
+    return [msg for i, msg in enumerate(messages) if i not in set(to_remove)]
+
+
+def _patched_apply_chat_template(processor, config, prompt, **kwargs):
+    prompt = _normalize_tool_messages(prompt)
+    return _orig_apply_chat_template(processor, config, prompt, **kwargs)
+
+
+_server_mod.apply_chat_template = _patched_apply_chat_template
 
 
 # --- Patch 1: Model path aliases ---
