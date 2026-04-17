@@ -35,6 +35,13 @@ old FDs keep writing to the stale inode; the new server gets a clean file.
 (`"hi"`, `max_tokens=20`, non-streaming) to load the model weights and JIT-compile the Metal
 kernels. Without this, the first real user request bears the full ~30-45s load penalty.
 
+**Model path trap**: the `--model` flag must use the full directory name
+`models/gemma-4-26b-a4b-it-MLX-8bit-unsloth`. The alias table in `run_server_vlm.py`
+only maps short client-side names (without the `models/` prefix), so passing
+`--model models/gemma-4-26b-a4b-it-8bit` at startup bypasses the alias and loads the
+wrong model. The warmup then primes that wrong model; the first real request triggers an
+unload/reload, wasting the warmup entirely.
+
 **Interactive detection**: tails `server_vlm.log` only when stdout is a TTY (`-t 1`), so
 cron/script invocations don't hang.
 
@@ -141,10 +148,64 @@ than upstream. The fork adds:
   per word (per-token) and not one giant block (full-buffer). Two per-iteration flags drive
   the logic: `reasoning_fragment` (set by all three branches of the state machine) and
   `thinking_just_ended` (True only for the token that contains THINK_END).
+
+- **Streaming state machine — two fixed bugs**:
+  1. *`elif` overwrite*: the THINK_START block set `in_thinking=True`, then a separate
+     `elif in_thinking:` branch immediately overwrote `reasoning_fragment` with the full
+     raw chunk text (including the `<|channel>` marker). Fixed by making THINK_START,
+     THINK_END, and mid-thinking branches a single `if/elif/elif` chain so they are
+     mutually exclusive.
+  2. *Same-chunk transition*: when thinking ends and a tool call starts in the same token
+     chunk (e.g. `"…/tmp/.<channel|><|tool_call>call:bash{…}"`), the `after` fragment from
+     the THINK_END split was assigned to `delta_content` before the tool-call detector ran,
+     leaking `<|tool_call>call:bash{…}` as visible content. Fixed by checking
+     `_TOOL_CALL_START in after` inside the THINK_END handler and setting `in_tool_call=True`
+     immediately.
+
+- **Tool call suppression in streaming**: `_TOOL_CALL_START = "<|tool_call>"` and
+  `_TOOL_CALL_END = "<tool_call|>"` are now tracked with an `in_tool_call` state flag.
+  While in that state, chunk text is silently dropped from the stream (but still accumulates
+  in `output_text` for post-generation `process_tool_calls` parsing). The final SSE chunk
+  carries the proper OpenAI `tool_calls` array; no raw Gemma 4 tool call syntax ever
+  reaches the client.
+
+- **SSE delta serialization**: all `chunk_data.model_dump_json()` calls use
+  `exclude_none=True` so reasoning-only chunks don't include `"content": null` and
+  content chunks don't include `"reasoning_content": null`.
 - **ThinkingBudgetCriteria gate fix**: on turn 2+, `input_ids` is trimmed by prompt cache
   (only new tokens remain), so the `<|think|>` gate token is missing and `enable_thinking`
   gets forced to False. Fixed by capturing `full_input_ids_list` before the cache trim and
   using it for the gate check.
+
+---
+
+## Known Issues and Quirks
+
+### opencode — image paths typed as text are not base64-encoded
+
+When a file path is typed into the opencode TUI (e.g. `/Users/hc/Pictures/foo.png what
+is this?`), opencode sends it as plain text, not as a base64 `image_url` content block.
+The model then has no image data and instead tries to use its `read` tool to open the
+file. The `read` tool is a text-file tool and the result is garbage.
+
+The online API (OpenRouter) does convert typed paths to base64 before sending. The local
+provider does not. Workaround: use opencode's explicit attachment UI (drag-drop or
+attachment button) rather than typing paths.
+
+### hermes — tool name mismatch (`duckduckgo-search` vs hermes toolset)
+
+The model generates `<|tool_call>call:duckduckgo-search{…}` (a name it learned from
+training data) but hermes's available tools depend on the active toolset. The `web_search`
+tool exists in hermes's `toolsets.py` but is only enabled in sessions that include the
+`"web"` or `"search"` toolset. A default `hermes chat` session doesn't include it.
+
+When the model's tool call fails ("Tool 'duckduckgo-search' does not exist"), hermes
+feeds the error back but the model ignores it and hallucinates a response. The retry
+logic exists in hermes (`_invalid_tool_retries`) but doesn't help when the model doesn't
+self-correct.
+
+Correct approach for web tasks: use `hermes chat --toolset web` or `--toolset browser`
+to ensure `web_search` or browser tools are in scope.
 
 ---
 
