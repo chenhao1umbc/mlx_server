@@ -21,6 +21,13 @@ Shell script to stop the old server and start a fresh one. Key behaviors:
 **Restart lock** (`mkdir .restart.lock`): prevents double-invocations. Stale locks (from
 killed processes) are auto-cleared by checking if the PID is still alive.
 
+**Lock-release trap**: the lock is held via `trap 'rm -rf "$LOCKDIR"' EXIT`, which fires when
+the script exits. When run interactively, `tail -f server_vlm.log` blocks indefinitely — the
+script never exits, so the lock is never released. Even `bash restart_vlm.sh &` (background)
+keeps the terminal's TTY on stdout, so `[ -t 1 ]` is true and the tail runs in the background
+holding the lock forever. Fix: explicitly `rm -rf "$LOCKDIR"; trap - EXIT` right after the
+warmup subshell is launched, before the tail section.
+
 **Kill sequence**:
 1. Kill the previous warmup subshell (stale curl fires accumulate otherwise)
 2. Kill child processes of the old server PID first (MLX workers aren't visible to `pkill -f`)
@@ -92,19 +99,21 @@ upgrades any raw `TurboQuantMSEState` to a shim after the first update.
 `stream_generate()` accepts `prompt_cache_state` for KV prefix reuse, but the server never
 passes one — every call rebuilds from scratch.
 
-Fix: maintain a dict of up to 4 `PromptCacheState` slots keyed by `hash(prompt[-400:])`
-(hash of last 400 chars). Each new request reuses the matching slot, so multi-turn
-conversations get prefix cache hits. Slots are evicted FIFO when full (4 slots covers
-opencode + hermes each with a few active conversations).
+Fix: maintain a dict of up to 4 `PromptCacheState` slots keyed by `hash(prompt[:400])`
+(hash of first 400 chars = system prompt start). Each new request reuses the matching slot,
+so multi-turn conversations get prefix cache hits. Slots are evicted FIFO when full (4 slots
+covers opencode + hermes each with a few active conversations).
 
-**Fingerprint trap**: using `prompt[:200]` (first 200 chars) caused collisions in multi-turn
-conversations — all turns share the same system prompt and early history, so different turns
-hashed to the same slot. The wrong KV state was reused, causing the model to generate reasoning
-content from a previous turn (e.g., weather question's reasoning appearing in the good news
-response). Fixed by keying on the tail of the prompt (`prompt[-400:]`), which always contains
-the current user message and is unique per turn. Full-string hash (`hash(prompt)`) was
-considered but is O(n) on 100k-token prompts; `hash(prompt[-400:])` is O(400) — constant
-time — with equivalent collision resistance for our use case.
+**Fingerprint key must be the PREFIX, not the tail**: `prompt[-400:]` (tail) is unique per turn
+because it contains the current user message → every turn is a cache MISS → every turn does a
+full 15900-token prefill. `prompt[:400]` (prefix = system prompt start) is identical across all
+turns of the same conversation → cache HIT on turn 2+ → only new tokens are prefilled. Confirmed
+by tmux test: "good" (turn 2) dropped from 25s prefill to 4s total response time.
+
+`PromptCacheState.find_prefix_length()` compares token IDs linearly and returns the length of
+the common prefix. When the new prompt extends the previous turn, the prefix covers all prior
+tokens and only the new ones are processed by the model. Different clients (opencode vs hermes)
+have different system prompts, so `prompt[:400]` gives different fingerprints → different slots.
 
 If cache reuse throws (e.g. shape mismatch after model reload), the specific slot is reset
 and the generation is retried from scratch.
