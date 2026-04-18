@@ -192,6 +192,13 @@ than upstream. The fork adds:
      `delta_content`, leaking the second raw tool call as visible text. Fixed by checking
      if `after` starts with `_TOOL_CALL_START` and re-entering `in_tool_call=True` instead
      of emitting.
+  5. *Consecutive empty thinking blocks*: when stalling after a failed tool call, the model
+     generates multiple empty thinking blocks back-to-back
+     (`<|channel>thought\n<channel|><|channel>thought\n<channel|>…`). The old single-pass
+     handlers only stripped one block; subsequent `<|channel>…` markers leaked as raw text
+     into `delta_content` and appeared verbatim in the response. Fixed with a while loop in
+     both the same-chunk THINK_START+THINK_END handler and the THINK_END handler, consuming
+     all consecutive empty thinking blocks before treating the remainder as content.
 
 - **Tool call suppression in streaming**: `_TOOL_CALL_START = "<|tool_call>"` and
   `_TOOL_CALL_END = "<tool_call|>"` are now tracked with an `in_tool_call` state flag.
