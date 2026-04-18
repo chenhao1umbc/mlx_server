@@ -327,6 +327,9 @@ def extract_non_streaming(raw):
                 _response = ""
                 break
         content = _response.lstrip("\n")
+    elif THINK_START in raw:
+        reasoning = None
+        content = raw.split(THINK_START, 1)[0].strip()
     else:
         reasoning = None
         content = raw
@@ -370,3 +373,20 @@ def test_non_streaming_no_thinking():
     content, reasoning = extract_non_streaming(raw)
     assert content == raw
     assert reasoning is None
+
+
+def test_non_streaming_truncated_thinking_no_end_marker():
+    """Truncated thinking (hit max_tokens before <channel|>) must not leak raw markers.
+    This is what causes hermes session titles like '<|channel>thought * Input: ...'."""
+    raw = f"{THINK_START}thought\n* Input: A screenshot of a terminal window"
+    content, reasoning = extract_non_streaming(raw)
+    assert THINK_START not in content, f"raw marker leaked into content: {content!r}"
+    assert reasoning is None
+
+
+def test_non_streaming_content_before_truncated_thinking():
+    """Any content generated before the thinking block starts is preserved."""
+    raw = f"some prefix{THINK_START}thought\ntruncated thinking..."
+    content, reasoning = extract_non_streaming(raw)
+    assert content == "some prefix"
+    assert THINK_START not in content
