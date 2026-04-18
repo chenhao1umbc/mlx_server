@@ -54,10 +54,22 @@ cron/script invocations don't hang.
 
 ---
 
-## run_server_vlm.py — The Five Patches
+## run_server_vlm.py — The Six Patches
 
 This file monkey-patches `mlx_vlm.server` and `mlx_vlm.generate` before starting the server,
 adding behavior that belongs in the server but isn't upstream yet.
+
+### Patch 0: Tool message normalization + error injection
+
+Converts OpenAI `role=tool` messages into Gemma 4's `tool_responses` format (nested inside the
+preceding assistant message). Without this, role=tool renders as a raw model turn and the model
+hallucinates instead of using the tool result.
+
+Additionally, when the last assistant message has tool_responses that indicate failure (dict with
+an `"error"` key, or string starting with `"error"`/`"not found"`/`"exception"`), a synthetic
+user message is appended: `"The tool call returned an error. Please inform the user of the error
+and do not fabricate or guess any information."` This prevents Gemma 4 from hallucinating a
+plausible-looking result when a tool like `vision_analyze` fails (e.g. file not found).
 
 ### Patch 1: Model path aliases
 
