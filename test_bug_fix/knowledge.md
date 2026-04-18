@@ -73,7 +73,13 @@ The `if TOOL_END` block fires **at most once per chunk** (uses `str.split(sep, 1
 **Fix**: while-loop in both the same-chunk THINK_START+THINK_END handler and the THINK_END handler.
 **Test**: `test_consecutive_empty_thinking_blocks_same_chunk`, `test_consecutive_empty_thinking_blocks_across_chunks`, `test_three_consecutive_empty_thinking_blocks`
 
-### Bug 6 — model hallucinates on tool error (fixed)
+### Bug 6 — non-streaming path missing consecutive thinking block handling (fixed)
+**Token sequence**: `"<|channel>thought\n<channel|><|channel>thought\n<channel|>real content"` in full generation output.
+**Root cause**: non-streaming extraction (server.py ~line 1450) used a single `split(_THINK_END, 1)`, leaving `_response = "<|channel>thought\n<channel|>real content"` with raw markers in the returned content. The streaming path had the while-loop fix but it was never applied to the non-streaming path.
+**Fix**: same while-loop pattern applied to `_response` after the initial split.
+**Test**: `test_non_streaming_consecutive_empty_blocks_leak`, `test_non_streaming_three_consecutive_blocks`
+
+### Bug 7 — model hallucinates on tool error (fixed)
 **Trigger**: `vision_analyze` (or any tool) returns a file-not-found / error response; model ignores it and generates a plausible-looking answer.
 **Root cause**: Gemma 4 doesn't reliably handle tool errors in `tool_responses` without an explicit instruction.
 **Fix**: in `_normalize_tool_messages`, detect error responses via `_is_tool_error()` and append a synthetic user message: `"The tool call returned an error. Please inform the user of the error and do not fabricate or guess any information."`

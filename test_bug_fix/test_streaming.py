@@ -304,3 +304,69 @@ def test_in_tool_call_state_cleared_after_end():
     content, reasoning, in_t, in_tc = simulate_chunks([chunk])
     assert "aftermath" in "".join(content)
     assert not in_tc
+
+
+# ---------------------------------------------------------------------------
+# Non-streaming path (server.py lines ~1450-1459)
+# Same vulnerability as streaming: consecutive empty thinking blocks leak
+# raw markers into _content. Mirror of the streaming fix applied here.
+# ---------------------------------------------------------------------------
+
+def extract_non_streaming(raw):
+    """Mirror of the non-streaming thinking extraction in chat_completions_endpoint."""
+    if THINK_START in raw and THINK_END in raw:
+        _after = raw.split(THINK_START, 1)[1]
+        _thinking, _response = _after.split(THINK_END, 1)
+        reasoning = _thinking.removeprefix("thought\n").lstrip("\n") or None
+        while _response.startswith(THINK_START):
+            _response = _response[len(THINK_START):]
+            _response = _response.removeprefix("thought\n")
+            if THINK_END in _response:
+                _, _response = _response.split(THINK_END, 1)
+            else:
+                _response = ""
+                break
+        content = _response.lstrip("\n")
+    else:
+        reasoning = None
+        content = raw
+    return content, reasoning
+
+
+def test_non_streaming_simple_thinking():
+    raw = f"{THINK_START}thought\nI reasoned about this.{THINK_END}Here is the answer."
+    content, reasoning = extract_non_streaming(raw)
+    assert content == "Here is the answer."
+    assert reasoning == "I reasoned about this."
+
+
+def test_non_streaming_thought_prefix_stripped():
+    raw = f"{THINK_START}thought\nmy reasoning{THINK_END}answer"
+    content, reasoning = extract_non_streaming(raw)
+    assert not reasoning.startswith("thought"), f"header prefix not stripped: {reasoning!r}"
+    assert "my reasoning" in reasoning
+
+
+def test_non_streaming_consecutive_empty_blocks_leak():
+    """Bug: consecutive blocks leave raw markers in _content."""
+    block = f"{THINK_START}thought\n{THINK_END}"
+    raw = block + block + "real content"
+    content, reasoning = extract_non_streaming(raw)
+    assert THINK_START not in content, f"raw marker leaked: {content!r}"
+    assert THINK_END not in content
+    assert "real content" in content
+
+
+def test_non_streaming_three_consecutive_blocks():
+    block = f"{THINK_START}thought\n{THINK_END}"
+    raw = block * 3 + "answer"
+    content, reasoning = extract_non_streaming(raw)
+    assert THINK_START not in content
+    assert "answer" in content
+
+
+def test_non_streaming_no_thinking():
+    raw = "plain response with no thinking tokens"
+    content, reasoning = extract_non_streaming(raw)
+    assert content == raw
+    assert reasoning is None
