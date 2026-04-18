@@ -83,7 +83,31 @@ def _normalize_tool_messages(messages):
                     id_to_assistant[tc_id] = i
 
     if not id_to_assistant:
-        return messages  # No tool calls — nothing to normalize
+        # No matchable tool_calls in assistant messages. Fall back: convert any
+        # role=tool messages to user messages so the model sees the result.
+        # This handles the case where the assistant turn is empty (hermes omits
+        # tool_calls when it can't propagate them) but still sends a role=tool result.
+        tool_msgs = [(i, m) for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if not tool_msgs:
+            return messages
+        result = []
+        for i, msg in enumerate(messages):
+            if msg.get("role") != "tool":
+                result.append(msg)
+                continue
+            content_text = msg.get("content", "")
+            try:
+                parsed = json.loads(content_text)
+            except Exception:
+                parsed = content_text
+            if _is_tool_error(parsed):
+                result.append({
+                    "role": "user",
+                    "content": f"The tool returned an error: {content_text}. Do not fabricate or guess any information — inform the user of the error.",
+                })
+            else:
+                result.append({"role": "user", "content": f"Tool result: {content_text}"})
+        return result
 
     # Collect role=tool messages to remove after injecting
     to_remove = []

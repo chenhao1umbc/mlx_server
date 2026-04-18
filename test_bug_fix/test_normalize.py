@@ -42,7 +42,31 @@ def _normalize_tool_messages(messages):
                     id_to_assistant[tc_id] = i
 
     if not id_to_assistant:
-        return messages
+        tool_msgs = [(i, m) for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if not tool_msgs:
+            return messages
+        result = []
+        for i, msg in enumerate(messages):
+            if msg.get("role") != "tool":
+                result.append(msg)
+                continue
+            content_text = msg.get("content", "")
+            try:
+                parsed = json.loads(content_text)
+            except Exception:
+                parsed = content_text
+            if _is_tool_error(parsed):
+                result.append(
+                    {
+                        "role": "user",
+                        "content": f"The tool returned an error: {content_text}. Do not fabricate or guess any information — inform the user of the error.",
+                    }
+                )
+            else:
+                result.append(
+                    {"role": "user", "content": f"Tool result: {content_text}"}
+                )
+        return result
 
     to_remove = []
     for i, msg in enumerate(messages):
@@ -283,3 +307,66 @@ def test_multiple_tool_calls_all_error_triggers_injection():
     ]
     result = _normalize_tool_messages(msgs)
     assert result[-1]["role"] == "user"
+
+
+# ---------------------------------------------------------------------------
+# Fallback path: assistant has no tool_calls (hermes sends empty assistant turn)
+# Root cause discovered via debug logging: assistant[2] tool_calls=None content=''
+# hermes omits tool_calls when it cannot propagate them but still sends role=tool.
+# ---------------------------------------------------------------------------
+
+
+def _make_messages_empty_assistant(tool_content):
+    """Hermes's actual format: assistant turn has no tool_calls, no content."""
+    return [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "describe this image /path/img.png"},
+        {"role": "assistant", "content": None, "tool_calls": None},
+        {"role": "tool", "tool_call_id": "call_abc", "content": tool_content},
+    ]
+
+
+def test_fallback_error_converted_to_user_message():
+    """When assistant has no tool_calls, role=tool error becomes a user message."""
+    error_json = '{"success": false, "error": "Invalid image source."}'
+    msgs = _make_messages_empty_assistant(error_json)
+    result = _normalize_tool_messages(msgs)
+    roles = [m["role"] for m in result]
+    assert "tool" not in roles, "role=tool must be removed"
+    last = result[-1]
+    assert last["role"] == "user"
+    assert "error" in last["content"].lower()
+    assert "fabricate" in last["content"].lower()
+
+
+def test_fallback_success_converted_to_user_message():
+    """When assistant has no tool_calls, role=tool success becomes a plain user message."""
+    msgs = _make_messages_empty_assistant("the weather is sunny")
+    result = _normalize_tool_messages(msgs)
+    roles = [m["role"] for m in result]
+    assert "tool" not in roles
+    last = result[-1]
+    assert last["role"] == "user"
+    assert "Tool result:" in last["content"]
+    assert "fabricate" not in last["content"]
+
+
+def test_fallback_preserves_other_messages():
+    """Non-tool messages are kept as-is in the fallback path."""
+    msgs = _make_messages_empty_assistant(
+        '{"success": false, "error": "file not found"}'
+    )
+    result = _normalize_tool_messages(msgs)
+    assert result[0]["role"] == "system"
+    assert result[1]["role"] == "user"
+    assert result[2]["role"] == "assistant"
+
+
+def test_fallback_not_triggered_without_tool_messages():
+    """If there are no role=tool messages, the fallback returns unchanged."""
+    msgs = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": None, "tool_calls": None},
+    ]
+    result = _normalize_tool_messages(msgs)
+    assert result is msgs
