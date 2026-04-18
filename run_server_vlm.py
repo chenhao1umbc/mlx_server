@@ -49,6 +49,16 @@ _gen_mod = sys.modules["mlx_vlm.generate"]
 # Without this, role=tool renders as <turn|><|turn>tool\n... which starts a
 # fresh model turn and the model hallucinates instead of using the tool result.
 
+def _is_tool_error(response):
+    """Return True if a tool_response value represents a failure."""
+    if isinstance(response, dict):
+        return "error" in response or response.get("status") == "error"
+    if isinstance(response, str):
+        low = response.lower()
+        return low.startswith("error") or "not found" in low or "exception" in low
+    return False
+
+
 def _normalize_tool_messages(messages):
     """Convert OpenAI role=tool messages into Gemma 4 tool_responses.
 
@@ -116,7 +126,20 @@ def _normalize_tool_messages(messages):
         return messages
 
     # Return a new list without the role=tool messages
-    return [msg for i, msg in enumerate(messages) if i not in set(to_remove)]
+    result = [msg for i, msg in enumerate(messages) if i not in set(to_remove)]
+
+    # If the last message is an assistant whose tool_responses all failed, inject
+    # an explicit user turn so the model acknowledges the error rather than
+    # hallucinating a plausible-sounding result.
+    if result and result[-1].get("role") == "assistant":
+        last_responses = result[-1].get("tool_responses", [])
+        if last_responses and any(_is_tool_error(r.get("response")) for r in last_responses):
+            result.append({
+                "role": "user",
+                "content": "The tool call returned an error. Please inform the user of the error and do not fabricate or guess any information.",
+            })
+
+    return result
 
 
 def _patched_apply_chat_template(processor, config, prompt, **kwargs):
