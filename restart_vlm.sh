@@ -98,6 +98,12 @@ echo "PID: $SERVER_PID"
 ) &
 echo "$!" > "$WARMUP_PID_FILE"
 
+# Lock is no longer needed — release it now so a second restart isn't blocked
+# while the optional tail runs. The critical section (kill → start → warmup launch)
+# is already complete.
+rm -rf "$LOCKDIR"
+trap - EXIT
+
 # Only tail interactively — skip when called from cron or scripts
 if [ -t 1 ]; then
     echo "Tailing server_vlm.log (Ctrl+C to exit, server keeps running)"

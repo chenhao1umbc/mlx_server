@@ -246,8 +246,10 @@ _TurboQuantKVCache.update_and_fetch = _patched_tq_update
 
 
 # --- Patch 4: Prompt cache injection ---
-# One PromptCacheState per conversation fingerprint (hash of last 400 chars of formatted prompt).
-# Prevents hermes/opencode from overwriting each other's KV cache.
+# One PromptCacheState per conversation fingerprint (hash of first 400 chars of formatted prompt).
+# Prefix-keyed (not tail): all turns share the same system-prompt prefix → same slot → KV
+# reuse across turns. Different clients (opencode vs hermes) have different system prompts →
+# different slots. PromptCacheState trims internally when two conversations diverge.
 
 _MAX_CACHE_SLOTS = 4
 _prompt_cache_slots: dict = {}  # fingerprint → PromptCacheState
@@ -255,7 +257,7 @@ _orig_stream_generate = _gen_mod.stream_generate
 
 
 def _get_cache_for_prompt(prompt) -> PromptCacheState:
-    fingerprint = hash(prompt[-400:]) if isinstance(prompt, str) else id(prompt)
+    fingerprint = hash(prompt[:400]) if isinstance(prompt, str) else id(prompt)
     if fingerprint not in _prompt_cache_slots:
         if len(_prompt_cache_slots) >= _MAX_CACHE_SLOTS:
             _prompt_cache_slots.pop(next(iter(_prompt_cache_slots)))
@@ -285,7 +287,7 @@ def _patched_stream_generate(
             flush=True,
         )
         # Reset only this conversation's cache slot, not all slots
-        fingerprint = hash(prompt[-400:]) if isinstance(prompt, str) else id(prompt)
+        fingerprint = hash(prompt[:400]) if isinstance(prompt, str) else id(prompt)
         _prompt_cache_slots[fingerprint] = PromptCacheState()
         kwargs["prompt_cache_state"] = _prompt_cache_slots[fingerprint]
         for result in _orig_stream_generate(
